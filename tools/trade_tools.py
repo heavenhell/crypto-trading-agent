@@ -138,6 +138,21 @@ def set_leverage_tool(symbol: str, leverage: int) -> dict:
     return {"symbol": sym, "leverage": leverage, "margin_mode": "isolated"}
 
 
+def futures_cancel(symbol: str) -> dict:
+    """撤销合约所有未成交挂单（止损单、限价单等）。"""
+    ex = get_futures()
+    sym = _swap_symbol(symbol)
+    try:
+        orders = ex.fetch_open_orders(sym)
+        canceled = []
+        for o in orders:
+            res = ex.cancel_order(o["id"], sym)
+            canceled.append(_summarize(res))
+        return {"canceled": canceled if canceled else "没有未成交挂单"}
+    except Exception as e:
+        return {"error": str(e), "hint": "可去 testnet.binancefuture.com 手动取消"}
+
+
 # ===================== 辅助 =====================
 
 def _summarize(order: dict) -> dict:

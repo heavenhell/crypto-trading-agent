@@ -13,7 +13,7 @@ TRADING_MODE = os.getenv("TRADING_MODE", "testnet")
 
 # ========== 风控护栏（硬限制，不可被 LLM 绕过）==========
 class Guardrails:
-    MAX_ORDER_USDT = 100          # 单笔最大名义价值（USDT）
+    MAX_ORDER_USDT = 100          # 单笔最大本金（USDT）—— 合约是本金额度，非名义价值
     MAX_LEVERAGE = 20             # 合约最大杠杆
     ALLOWED_SYMBOLS = {"BTC", "ETH", "BNB"}   # 允许交易的币种（base）
     MARGIN_MODE = "isolated"      # 逐仓
@@ -46,3 +46,6 @@ FUTURES_KEYS = {
     "apiKey": os.getenv("BINANCE_FUTURES_TESTNET_API_KEY"),
     "secret": os.getenv("BINANCE_FUTURES_TESTNET_SECRET"),
 }
+
+# ========== 飞书机器人 ==========
+FEISHU_WEBHOOK_URL = os.getenv("FEISHU_WEBHOOK_URL", "")

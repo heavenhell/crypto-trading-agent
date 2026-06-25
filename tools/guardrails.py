@@ -32,21 +32,25 @@ def check_order(order: dict) -> tuple[bool, str]:
         if lev < 1 or lev > Guardrails.MAX_LEVERAGE:
             return False, f"杠杆 {lev}x 超出允许范围 1~{Guardrails.MAX_LEVERAGE}x"
 
-    # 3. 单笔金额上限（按名义价值 USDT 估算）
-    notional = _estimate_notional(order)
-    if notional is not None and notional > Guardrails.MAX_ORDER_USDT:
-        return False, f"订单名义价值约 {notional:.2f} USDT，超过上限 {Guardrails.MAX_ORDER_USDT}"
+    # 3. 单笔本金上限（合约有杠杆时检查本金，现货本金=名义价值）
+    margin = _estimate_margin(order)
+    if margin is not None and margin > Guardrails.MAX_ORDER_USDT:
+        return False, f"订单本金约 {margin:.2f} USDT，超过上限 {Guardrails.MAX_ORDER_USDT}"
 
     return True, "护栏校验通过"
 
 
-def _estimate_notional(order: dict):
-    """估算订单名义价值（USDT）。用于金额上限校验。"""
-    # 如果用户直接给了 USDT 金额
+def _estimate_margin(order: dict):
+    """估算订单所需本金/保证金（USDT）。
+
+    - amount_usdt 就是本金（系统提示已明确），直接返回
+    - amount（币数量）× 当前市价 → 名义价值；合约有杠杆则 ÷杠杆 = 本金
+    - 现货无杠杆，本金 = 名义价值
+    """
     amount_usdt = order.get("amount_usdt")
     if amount_usdt is not None:
         return float(amount_usdt)
-    # 如果给的是币的数量，用当前价估算
+
     amount = order.get("amount")
     if amount is not None:
         try:
@@ -57,7 +61,11 @@ def _estimate_notional(order: dict):
             else:
                 ex = get_spot()
                 price = ex.fetch_ticker(f"{base}/USDT")["last"]
-            return float(amount) * float(price)
+            notional = float(amount) * float(price)
+            leverage = order.get("leverage")
+            if leverage and leverage > 0:
+                return notional / float(leverage)
+            return notional
         except Exception:
             return None   # 估不出就不卡金额（但其他护栏仍生效）
     return None

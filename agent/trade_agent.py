@@ -31,7 +31,14 @@ from tools.query_tools import (
 )
 from tools.guardrails import check_order, needs_confirmation
 from tools import trade_tools
-from tools.trade_tools import set_leverage_tool
+from tools.trade_tools import set_leverage_tool, futures_cancel
+from tools.market_data import (
+    fetch_fear_greed_index, fetch_trending_coins,
+    fetch_coingecko_community, fetch_santiment_social,
+)
+from tools.technical_analysis import (
+    analyze_ma, analyze_rsi, analyze_macd, analyze_bollinger,
+)
 from tools.order_store import init_db, log_order
 
 
@@ -42,6 +49,14 @@ fut_ticker = tool(get_futures_ticker)
 fut_balance = tool(get_futures_balance)
 positions = tool(get_positions)
 funding = tool(get_funding_rate)
+fear_greed = tool(fetch_fear_greed_index)
+trending = tool(fetch_trending_coins)
+coin_community = tool(fetch_coingecko_community)
+santiment = tool(fetch_santiment_social)
+ma = tool(analyze_ma)
+rsi = tool(analyze_rsi)
+macd = tool(analyze_macd)
+bollinger = tool(analyze_bollinger)
 
 
 # ============ 提议订单工具（关键！不下单，只结构化意图）============
@@ -62,7 +77,7 @@ def propose_order(
     参数说明：
     - market: 'spot'(现货) 或 'futures'(合约)
     - action: 现货用 'buy'/'sell'/'limit_buy'/'limit_sell'/'cancel'；
-              合约用 'open_long'/'open_short'/'close'/'set_leverage'
+              合约用 'open_long'/'open_short'/'close'/'set_leverage'/'cancel'
     - symbol: 币种，如 'BTC'/'ETH'/'BNB'
     - amount_usdt: 按 USDT 金额下单时填（如"买100 USDT的BTC"）
     - amount: 按币的数量下单时填（如"开0.1个ETH多单"；平仓时可指定部分数量）
@@ -76,7 +91,9 @@ def propose_order(
     return "ORDER_PROPOSED"   # 实际处理在 guardrail 节点，这里只占位
 
 
-READ_TOOLS = [spot_ticker, spot_balance, fut_ticker, fut_balance, positions, funding]
+READ_TOOLS = [spot_ticker, spot_balance, fut_ticker, fut_balance, positions, funding,
+               fear_greed, trending, coin_community, santiment,
+               ma, rsi, macd, bollinger]
 ALL_TOOLS = READ_TOOLS + [propose_order]
 
 
@@ -109,7 +126,17 @@ SYSTEM_PROMPT = f"""你是数字货币交易助手，操作 Binance testnet（�
    例：100 USDT × 10倍 → 本金=100，合法！
 
 规则：
-- 查询类问题（价格/余额/持仓/资金费率）直接调只读工具，简洁中文回答。
+- 查询类问题（价格/余额/持仓/资金费率/技术指标/市场情绪）直接调只读工具，简洁中文回答。
+- 市场情绪/恐惧贪婪指数 → 调 fetch_fear_greed_index
+- 热门币种/趋势榜 → 调 fetch_trending_coins
+- 社区数据/粉丝数（某币 Telegram/Facebook/Reddit） → 调 fetch_coingecko_community，symbol 用小写全名（如 bitcoin、ethereum）
+- 某币社交情绪/社交量/开发活跃度 → 调 fetch_santiment_social（免费 tier 有 ~30 天延迟）
+- 技术分析（趋势/超买超卖/金叉死叉/波动率）→ 调对应指标工具：
+  - 趋势方向/金叉死叉 → analyze_ma(symbol='BTC', timeframe='1h')
+  - 超买超卖/RSI → analyze_rsi(symbol='BTC', timeframe='1h')
+  - MACD/趋势拐点 → analyze_macd(symbol='BTC', timeframe='4h')
+  - 布林带/波动率/变盘 → analyze_bollinger(symbol='BTC', timeframe='1d')
+  - ★ 用户问「该买吗/做多还是做空/现在入场吗」，应综合调多个指标 + fetch_fear_greed_index，给出综合建议（但不调用 propose_order）
 - 用户想下单/开仓/平仓/撤单时，调用 propose_order 把意图结构化（这不会真下单，
   会先经过护栏和人工确认）。把用户的自然语言准确转成 propose_order 的参数。
 - 例："5倍杠杆开多0.1个ETH止损3000" →
@@ -135,7 +162,11 @@ SYSTEM_PROMPT = f"""你是数字货币交易助手，操作 Binance testnet（�
 - 平仓 close 参数说明：
   不传 amount → 平全部 / 传 amount → 部分平仓
   不传 price → 市价立刻平 / 传 price → 挂限价单等价格到了再平（止盈/止损用）
-- 护栏拒绝或用户否决后，如实告知用户原因，不要重复尝试绕过。"""
+- ★★★ 每次只能调用一次 propose_order！即使用户说「BTC和ETH各下一单」，也只提交第一个订单，在回复中说明另一个订单请用户单独提交。
+- 护栏拒绝或用户否决后，如实告知用户原因，不要重复尝试绕过。
+		- ★★★ 订单执行失败（❌ 下单失败）后，只报告失败原因和可能的原因，绝对不要自动重试或换方式重试！等用户下一步指示。
+	- ★★★ 订单执行成功后，只报告结果（已成交/已平仓/已设杠杆等），绝对不要再次调用 propose_order！
+	  即使你觉得参数可以优化，也不要在同一轮对话里重新提交订单。等用户下一步指示。"""
 
 
 # ============ 节点 ============
@@ -174,22 +205,71 @@ def read_tools_node(state: TradeState):
 
 
 def guardrail_node(state: TradeState):
-    """护栏硬校验。从 propose_order 的 tool_call 取订单意图。"""
+    """护栏硬校验。从 propose_order 的 tool_call 取订单意图。
+
+    ★ 关键：如果 LLM 一次调了多个 propose_order（如 BTC+ETH），
+    必须给每个 tool_call 都有 ToolMessage 回复，否则 DeepSeek API 报错：
+    "insufficient tool messages following tool_calls message"
+    """
     last = state["messages"][-1]
-    tc = next(t for t in last.tool_calls if t["name"] == "propose_order")
+    # 找出所有 propose_order（可能有多个）
+    propose_tcs = [t for t in last.tool_calls if t["name"] == "propose_order"]
+    if not propose_tcs:
+        return {"pending_order": None}
+
+    # 只处理第一个订单，其余的一律跳过并告知 LLM
+    tc = propose_tcs[0]
     order = dict(tc["args"])
     order["_tool_call_id"] = tc["id"]
+
+    # 多余的 propose_order → 立刻给 ToolMessage 回复（防止 message 序列非法）
+    extra_msgs = []
+    for extra_tc in propose_tcs[1:]:
+        extra_msgs.append(ToolMessage(
+            content="同一轮只能提交一个订单。请等当前订单处理完毕后再提交下一个。",
+            tool_call_id=extra_tc["id"],
+        ))
+
+    # ── 自动重试检测 ──
+    # 如果上次订单处理已结束（有 ToolMessage 结果）且用户没发新消息，
+    # 说明 LLM 在自动重试 → 直接拒绝
+    from langchain_core.messages import HumanMessage
+    last_user_idx = -1
+    for i in range(len(state["messages"]) - 2, -1, -1):
+        if isinstance(state["messages"][i], HumanMessage):
+            last_user_idx = i
+            break
+    # 找到最近一次 propose_order 的 ToolMessage 回复在哪个位置
+    last_resolved_idx = -1
+    for i in range(len(state["messages"]) - 2, -1, -1):
+        m = state["messages"][i]
+        if isinstance(m, ToolMessage) and m.tool_call_id:
+            content = str(m.content)
+            if any(kw in content for kw in ("订单已执行", "下单失败", "订单被护栏拒绝", "用户否决")):
+                last_resolved_idx = i
+                break
+    if last_resolved_idx > last_user_idx:
+        # LLM 在没有用户新消息的情况下自动重试 → 拒绝
+        msg = ToolMessage(
+            content="⛔ 上一笔订单已处理完毕，请等待用户下一步指示后再提交新订单。不要自动重试！",
+            tool_call_id=tc["id"],
+        )
+        log_order(state.get("last_user_query", ""), order, True,
+                  "护栏拒绝：自动重试", "rejected")
+        return {"messages": [msg] + extra_msgs, "pending_order": None}
 
     ok, reason = check_order(order)
     print(f"  [护栏] {reason}")
 
     if not ok:
-        # 拒绝：记录 + 把结果作为 ToolMessage 回给 agent
         log_order(state.get("last_user_query", ""), order, False, reason)
         msg = ToolMessage(content=f"订单被护栏拒绝：{reason}", tool_call_id=tc["id"])
-        return {"messages": [msg], "pending_order": None}
+        return {"messages": [msg] + extra_msgs, "pending_order": None}
 
-    return {"pending_order": order}
+    result = {"pending_order": order}
+    if extra_msgs:
+        result["messages"] = extra_msgs
+    return result
 
 
 def route_after_guardrail(state: TradeState):
@@ -276,11 +356,22 @@ def _dispatch_order(order: dict):
             return trade_tools.spot_cancel(sym, order.get("order_id"))
 
     elif m == "futures":
+        # 合约开仓：如果 LLM 传了 amount_usdt（本金），自动换算为币的数量
+        def _coin_amount(order: dict) -> float:
+            amt = order.get("amount")
+            if amt is not None:
+                return float(amt)
+            usdt = order.get("amount_usdt")
+            if usdt is not None:
+                from exchange import get_futures
+                price = get_futures().fetch_ticker(f"{sym}/USDT:USDT")["last"]
+                return float(usdt) / float(price)
+            raise ValueError("必须指定 amount（币数量）或 amount_usdt（本金 USDT）")
         if a == "open_long":
-            return trade_tools.futures_open(sym, "long", order["amount"],
+            return trade_tools.futures_open(sym, "long", _coin_amount(order),
                                             order["leverage"], order.get("stop_loss"))
         if a == "open_short":
-            return trade_tools.futures_open(sym, "short", order["amount"],
+            return trade_tools.futures_open(sym, "short", _coin_amount(order),
                                             order["leverage"], order.get("stop_loss"))
         if a == "close":
             price = order.get("price")
@@ -292,6 +383,8 @@ def _dispatch_order(order: dict):
                 sym, order.get("side"), order.get("amount"), price)
         if a == "set_leverage":
             return set_leverage_tool(sym, order["leverage"])
+        if a == "cancel":
+            return futures_cancel(sym)
 
     raise ValueError(f"不支持的操作: market={m}, action={a}")
 

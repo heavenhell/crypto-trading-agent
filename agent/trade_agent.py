@@ -39,6 +39,7 @@ from tools.market_data import (
 from tools.technical_analysis import (
     analyze_ma, analyze_rsi, analyze_macd, analyze_bollinger,
 )
+from tools.web_search import search_web
 from tools.order_store import init_db, log_order
 
 
@@ -57,6 +58,7 @@ ma = tool(analyze_ma)
 rsi = tool(analyze_rsi)
 macd = tool(analyze_macd)
 bollinger = tool(analyze_bollinger)
+web_search = tool(search_web)
 
 
 # ============ 提议订单工具（关键！不下单，只结构化意图）============
@@ -93,7 +95,7 @@ def propose_order(
 
 READ_TOOLS = [spot_ticker, spot_balance, fut_ticker, fut_balance, positions, funding,
                fear_greed, trending, coin_community, santiment,
-               ma, rsi, macd, bollinger]
+               ma, rsi, macd, bollinger, web_search]
 ALL_TOOLS = READ_TOOLS + [propose_order]
 
 
@@ -137,6 +139,7 @@ SYSTEM_PROMPT = f"""你是数字货币交易助手，操作 Binance testnet（�
   - MACD/趋势拐点 → analyze_macd(symbol='BTC', timeframe='4h')
   - 布林带/波动率/变盘 → analyze_bollinger(symbol='BTC', timeframe='1d')
   - ★ 用户问「该买吗/做多还是做空/现在入场吗」，应综合调多个指标 + fetch_fear_greed_index，给出综合建议（但不调用 propose_order）
+- 联网搜索：当用户问「有什么利空」「最近有什么新闻」「市场发生了什么」等需要最新信息的问题时，调 search_web(query=用户问题的关键词)。拿到搜索结果后综合分析，结合技术面/情绪面给出判断。
 - 用户想下单/开仓/平仓/撤单时，调用 propose_order 把意图结构化（这不会真下单，
   会先经过护栏和人工确认）。把用户的自然语言准确转成 propose_order 的参数。
 - 例："5倍杠杆开多0.1个ETH止损3000" →

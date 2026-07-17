@@ -78,7 +78,6 @@ def make_futures_exchange():
         "options": {
             "defaultType": "future",
             "adjustForTimeDifference": True,
-            "hedgeMode": True,          # ★ 对冲模式：允许同时持有 long + short
         },
     })
     if TRADING_MODE == "testnet":

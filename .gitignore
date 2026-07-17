@@ -12,8 +12,14 @@ venv/
 
 # SQLite
 *.db
+*.db-*
+
+# Local process logs
+runtime/
+*.log
 
 # IDE
+.claude/
 .vscode/
 .idea/
 *.swp
@@ -26,3 +32,4 @@ frontend/out/
 frontend/.env.local
 frontend/.playwright-cli/
 frontend/output/playwright/
+.playwright-cli/

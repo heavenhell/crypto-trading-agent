@@ -25,6 +25,7 @@ if str(ROOT) not in sys.path:
 
 from api.schemas import ChatRequest, DecisionRequest
 from config.settings import Guardrails, TRADING_MODE
+from context_engine import get_context_engine
 from tools.order_store import init_db, recent_orders
 
 app = FastAPI(title="Crypto Agent API", version="0.3.0")
@@ -116,6 +117,64 @@ def _demo_candles(symbol: str, limit: int) -> list[dict]:
     return candles
 
 
+def _account_snapshot(payload: dict) -> dict:
+    """Add normalized portfolio totals without exposing exchange credentials."""
+    spot = payload.get("spot") if isinstance(payload.get("spot"), dict) else {}
+    futures = payload.get("futures") if isinstance(payload.get("futures"), dict) else {}
+    positions = payload.get("positions") if isinstance(payload.get("positions"), list) else []
+    stablecoins = {"USDT", "USDC", "FDUSD", "TUSD", "BUSD"}
+    prices: dict[str, float] = {}
+
+    non_stable_assets = [asset for asset in spot if asset not in stablecoins]
+    if non_stable_assets:
+        try:
+            ticker_rows = _binance_json("/api/v3/ticker/price", {})
+            if isinstance(ticker_rows, list):
+                prices = {
+                    str(row.get("symbol")): float(row.get("price") or 0)
+                    for row in ticker_rows
+                    if isinstance(row, dict)
+                }
+        except Exception as exc:
+            payload["errors"].append({"scope": "valuation", "message": str(exc)})
+
+    spot_assets = []
+    spot_value = 0.0
+    unpriced_assets = 0
+    for asset, raw_total in spot.items():
+        total = float(raw_total or 0)
+        price = 1.0 if asset in stablecoins else prices.get(f"{asset}USDT")
+        value = total * price if price is not None else None
+        if value is None:
+            unpriced_assets += 1
+        else:
+            spot_value += value
+        spot_assets.append(
+            {
+                "asset": asset,
+                "total": total,
+                "price_usdt": price,
+                "value_usdt": value,
+            }
+        )
+    spot_assets.sort(key=lambda item: item["value_usdt"] or 0, reverse=True)
+
+    futures_equity = float(futures.get("USDT_total") or 0)
+    available_margin = float(futures.get("USDT_free") or 0)
+    unrealized_pnl = sum(float(position.get("unrealized_pnl") or 0) for position in positions)
+    payload["spot_assets"] = spot_assets
+    payload["summary"] = {
+        "total_equity_usdt": spot_value + futures_equity,
+        "spot_value_usdt": spot_value,
+        "futures_equity_usdt": futures_equity,
+        "available_margin_usdt": available_margin,
+        "unrealized_pnl_usdt": unrealized_pnl,
+        "position_count": len(positions),
+        "unpriced_asset_count": unpriced_assets,
+    }
+    return payload
+
+
 @app.on_event("startup")
 def startup() -> None:
     init_db()
@@ -132,7 +191,21 @@ def health() -> dict:
             "allowed_symbols": sorted(Guardrails.ALLOWED_SYMBOLS),
             "confirmation_required": Guardrails.REQUIRE_CONFIRM_ALL_WRITES,
         },
+        "capabilities": {
+            "mcp": True,
+            "persistent_context": True,
+            "context_compression": True,
+            "context_retrieval": "sqlite_fts5",
+            "context_quality_control": True,
+        },
     }
+
+
+@app.get("/api/context/{session_id}/stats")
+def context_stats(session_id: str) -> dict:
+    if not 8 <= len(session_id) <= 128:
+        raise HTTPException(status_code=400, detail="Invalid session id")
+    return get_context_engine().stats(session_id)
 
 
 @app.get("/api/market/{symbol}/candles")
@@ -184,7 +257,7 @@ def account() -> dict:
             payload[key] = callback()
         except Exception as exc:
             payload["errors"].append({"scope": key, "message": str(exc)})
-    return payload
+    return _account_snapshot(payload)
 
 
 @app.get("/api/orders")

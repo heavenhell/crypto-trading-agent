@@ -8,7 +8,7 @@
    把 `.env` 的 `TRADING_MODE` 改成 `mainnet` 才生效。**强烈建议先在 testnet 跑几百次。**
 2. **LLM 永远碰不到真实下单动作**。它只能：调只读工具、或调 `propose_order`
    把订单意图结构化。真正下单在 `execute` 节点，且必经 **护栏 + 人工确认**。
-3. **护栏是硬限制**（`config/settings.py`）：单笔≤100 USDT、杠杆≤20、
+3. **护栏是硬限制**（`config/settings.py`）：单笔保证金≤100 USDT、杠杆≤20、
    白名单 BTC/ETH/BNB、合约逐仓。LLM 无法绕过；越界订单直接拒。
 4. **每笔操作都记进 SQLite**（`tools/orders.db`），含意图/护栏结果/人工决定/执行结果，可审计。
 
@@ -75,6 +75,14 @@ BTC 现货多少钱？      我的合约余额？      我有哪些持仓？    
 ## 切换 DeepSeek
 
 `.env` 设 `LLM_PROVIDER=deepseek` 并填 `DEEPSEEK_API_KEY`。
+
+## MCP 与持久化上下文
+
+项目现已内置 Atlas Crypto MCP Server，并支持 Binance、CoinGecko、DefiLlama、
+Alternative.me、Santiment、新闻搜索和上下文检索。上下文使用 SQLite 持久化，
+具备自动压缩、FTS5 检索、来源/时效质量控制，以及特殊事件和用户原始语言保留。
+
+详细架构、工具列表和启动方式见 [`docs/MCP_CONTEXT_ENGINEERING.md`](docs/MCP_CONTEXT_ENGINEERING.md)。
 
 ## ⚠️ 上线（切 mainnet）前必做
 

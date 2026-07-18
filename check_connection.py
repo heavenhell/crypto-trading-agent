@@ -5,13 +5,17 @@
   2. pip install -r requirements.txt
 运行：python check_connection.py
 """
+import sys
+
 from exchange import get_spot, get_futures
 
 
-def main():
+def main() -> int:
     print("=" * 50)
     print("阶段 0：testnet 连通性自检（不涉及任何交易）")
     print("=" * 50)
+
+    healthy = True
 
     # --- 现货 ---
     try:
@@ -23,6 +27,7 @@ def main():
         usdt = bal.get("USDT", {}).get("free", 0)
         print(f"  现货 USDT 余额: {usdt}")
     except Exception as e:
+        healthy = False
         print(f"\n[现货] [FAIL] 失败: {e}")
         print("  排查：现货 key 是否来自 testnet.binance.vision？")
 
@@ -36,11 +41,16 @@ def main():
         usdt = bal.get("USDT", {}).get("free", 0)
         print(f"  合约 USDT 余额: {usdt}")
     except Exception as e:
+        healthy = False
         print(f"\n[合约] [FAIL] 失败: {e}")
         print("  排查：合约 key 是否来自 testnet.binancefuture.com？（与现货不同）")
 
-    print("\n两个都显示 [OK] 就可以进入阶段 1/2 了。")
+    if healthy:
+        print("\n[OK] 两个连接都正常，可以进入下一阶段。")
+        return 0
+    print("\n[FAIL] 至少一个连接失败，请先修复连接问题。")
+    return 1
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

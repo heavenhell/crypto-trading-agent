@@ -17,6 +17,26 @@ DEMO_SPOT_BASE = "https://demo-api.binance.com"
 DEMO_FAPI_BASE = "https://demo-fapi.binance.com"
 
 
+def demo_api_urls() -> dict[str, str]:
+    """Return the authoritative ccxt URL map for Binance Demo Trading."""
+    return {
+        "public": DEMO_SPOT_BASE + "/api/v3",
+        "private": DEMO_SPOT_BASE + "/api/v3",
+        "v1": DEMO_SPOT_BASE + "/api/v1",
+        "fapiPublic": DEMO_FAPI_BASE + "/fapi/v1",
+        "fapiPublicV2": DEMO_FAPI_BASE + "/fapi/v2",
+        "fapiPublicV3": DEMO_FAPI_BASE + "/fapi/v3",
+        "fapiPrivate": DEMO_FAPI_BASE + "/fapi/v1",
+        "fapiPrivateV2": DEMO_FAPI_BASE + "/fapi/v2",
+        "fapiPrivateV3": DEMO_FAPI_BASE + "/fapi/v3",
+    }
+
+
+def _apply_demo_urls(exchange) -> None:
+    """Apply the shared Demo Trading endpoint map to a ccxt exchange."""
+    exchange.urls["api"] = demo_api_urls()
+
+
 def make_spot_exchange():
     """现货实例。
 
@@ -41,18 +61,7 @@ def make_spot_exchange():
 
     # 第二步：替换 API URL 为 Demo Trading 端点 + 注入密钥
     if TRADING_MODE == "testnet":
-        ex.urls["api"] = {
-            "public": DEMO_SPOT_BASE + "/api/v3",
-            "private": DEMO_SPOT_BASE + "/api/v3",
-            "v1": DEMO_SPOT_BASE + "/api/v1",
-            # fapi 端点（持仓查询等会用到）
-            "fapiPublic": DEMO_FAPI_BASE + "/fapi/v1",
-            "fapiPublicV2": DEMO_FAPI_BASE + "/fapi/v2",
-            "fapiPublicV3": DEMO_FAPI_BASE + "/fapi/v3",
-            "fapiPrivate": DEMO_FAPI_BASE + "/fapi/v1",
-            "fapiPrivateV2": DEMO_FAPI_BASE + "/fapi/v2",
-            "fapiPrivateV3": DEMO_FAPI_BASE + "/fapi/v3",
-        }
+        _apply_demo_urls(ex)
         ex.options["fetchCurrencies"] = False
         ex.has["fetchCurrencies"] = False
 
@@ -87,19 +96,7 @@ def make_futures_exchange():
 
     # 第二步：替换 API URL 为 Demo Trading 端点 + 注入密钥
     if TRADING_MODE == "testnet":
-        ex.urls["api"] = {
-            # 现货端点（合约也需要这些：查余额、查市场等可能走 sapi）
-            "public": DEMO_SPOT_BASE + "/api/v3",
-            "private": DEMO_SPOT_BASE + "/api/v3",
-            "v1": DEMO_SPOT_BASE + "/api/v1",
-            # 合约 API 端点 —— 注意 V1/V2/V3 路径不同！
-            "fapiPublic": DEMO_FAPI_BASE + "/fapi/v1",
-            "fapiPublicV2": DEMO_FAPI_BASE + "/fapi/v2",
-            "fapiPublicV3": DEMO_FAPI_BASE + "/fapi/v3",
-            "fapiPrivate": DEMO_FAPI_BASE + "/fapi/v1",
-            "fapiPrivateV2": DEMO_FAPI_BASE + "/fapi/v2",
-            "fapiPrivateV3": DEMO_FAPI_BASE + "/fapi/v3",
-        }
+        _apply_demo_urls(ex)
 
     # 注入密钥（load_markets 之后才设置，因为 demo 端点的公共接口不需要 auth）
     ex.apiKey = FUTURES_KEYS["apiKey"]

@@ -4,6 +4,8 @@
 所有下单意图在执行前必须先过这一关。越界直接拒，根本到不了人工确认。
 这是"即使 LLM 解析错了也不会造成损失"的第一道防线。
 """
+from collections.abc import Callable
+
 from config.settings import Guardrails
 from exchange import get_spot, get_futures
 from tools.order_sizing import (
@@ -17,6 +19,7 @@ from tools.order_sizing import (
 SPOT_ACTIONS = {"buy", "sell", "limit_buy", "limit_sell", "cancel"}
 FUTURES_ACTIONS = {"open_long", "open_short", "close", "set_leverage", "cancel"}
 RISK_INCREASING_ACTIONS = {"buy", "sell", "limit_buy", "limit_sell", "open_long", "open_short"}
+PriceFetcher = Callable[[str, str], object]
 
 
 def _base_of(symbol: str) -> str:
@@ -24,7 +27,11 @@ def _base_of(symbol: str) -> str:
     return symbol.upper().split("/")[0].split(":")[0]
 
 
-def check_order(order: dict) -> tuple[bool, str]:
+def check_order(
+    order: dict,
+    *,
+    price_fetcher: PriceFetcher | None = None,
+) -> tuple[bool, str]:
     """
     校验一个下单意图。order 是 LLM 解析出来的结构化字典，形如：
       {market: 'spot'/'futures', action: 'buy'/'sell'/'open_long'/...,
@@ -65,7 +72,7 @@ def check_order(order: dict) -> tuple[bool, str]:
     if action not in RISK_INCREASING_ACTIONS:
         return True, "护栏校验通过"
     try:
-        margin = _estimate_margin(order)
+        margin = _estimate_margin(order, price_fetcher=price_fetcher)
     except OrderSizingError as exc:
         return False, f"无法安全估算订单本金：{exc}"
     if margin > Guardrails.MAX_ORDER_USDT:
@@ -106,7 +113,18 @@ def _validate_action_fields(order: dict, market: str, action: str) -> str | None
     return None
 
 
-def _estimate_margin(order: dict) -> float:
+def _default_price_fetcher(market: str, base: str) -> object:
+    """Fetch a current market price for production guardrail checks."""
+    if market == "futures":
+        return get_futures().fetch_ticker(f"{base}/USDT:USDT")["last"]
+    return get_spot().fetch_ticker(f"{base}/USDT")["last"]
+
+
+def _estimate_margin(
+    order: dict,
+    *,
+    price_fetcher: PriceFetcher | None = None,
+) -> float:
     """估算订单所需本金/保证金（USDT）。
 
     - amount_usdt 就是本金（系统提示已明确），直接返回
@@ -121,11 +139,12 @@ def _estimate_margin(order: dict) -> float:
     if amount is None:
         raise OrderSizingError("订单缺少 amount 或 amount_usdt")
     base = _base_of(order["symbol"])
+    market = str(order.get("market") or "").lower()
+    fetch_price = price_fetcher or _default_price_fetcher
     try:
-        if order.get("market") == "futures":
-            price = get_futures().fetch_ticker(f"{base}/USDT:USDT")["last"]
+        price = fetch_price(market, base)
+        if market == "futures":
             return margin_from_contracts(amount, order.get("leverage"), price)
-        price = get_spot().fetch_ticker(f"{base}/USDT")["last"]
         return notional_from_amount(amount, price)
     except OrderSizingError:
         raise

@@ -6,7 +6,7 @@ from tools.guardrails import check_order
 
 @pytest.fixture(autouse=True)
 def no_real_daily_pnl_call(monkeypatch):
-    monkeypatch.setattr("tools.guardrails.fetch_daily_realized_pnl", lambda: 0.0)
+    monkeypatch.setattr("tools.guardrails.cached_daily_realized_pnl", lambda: 0.0)
 
 
 def test_amount_usdt_is_futures_margin_without_fetching_price():
@@ -204,4 +204,24 @@ def test_daily_loss_does_not_block_risk_reducing_actions(market, action):
         order,
         daily_pnl_fetcher=lambda: -10_000,
     )
+    assert passed, reason
+
+
+def test_percentage_take_profit_requires_explicit_side():
+    passed, reason = check_order({
+        "market": "futures",
+        "action": "close",
+        "symbol": "ETH",
+        "take_profit_percent": 50,
+    })
+    assert not passed
+    assert "side" in reason
+
+    passed, reason = check_order({
+        "market": "futures",
+        "action": "close",
+        "symbol": "ETH",
+        "side": "short",
+        "take_profit_percent": 50,
+    })
     assert passed, reason

@@ -7,17 +7,21 @@ continue through the LangGraph guardrail and interrupt/approval path.
 from __future__ import annotations
 
 import json
+import hmac
+import ipaddress
 import math
 import os
 import sys
 import threading
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -25,7 +29,10 @@ if str(ROOT) not in sys.path:
 
 from api.schemas import ChatRequest, ContextPromotionRequest, DecisionRequest
 from config.settings import (
+    API_BIND_HOST,
+    API_BIND_PORT,
     Guardrails,
+    LOCAL_API_TOKEN,
     TRADING_MODE,
     require_trading_mode_confirmation,
 )
@@ -41,21 +48,78 @@ app.add_middleware(
     ],
     allow_credentials=False,
     allow_methods=["GET", "POST"],
-    allow_headers=["Content-Type"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
 _graph = None
-_graph_lock = threading.RLock()
+_graph_init_lock = threading.RLock()
+_session_locks_guard = threading.Lock()
+_session_locks: dict[str, tuple[threading.RLock, int]] = {}
 
 
 def _get_graph():
     global _graph
-    with _graph_lock:
+    with _graph_init_lock:
         if _graph is None:
             from agent.trade_agent import build_graph
 
             _graph = build_graph()
     return _graph
+
+
+@contextmanager
+def _session_guard(session_id: str):
+    """Serialize one LangGraph thread without blocking unrelated sessions."""
+    with _session_locks_guard:
+        lock, users = _session_locks.get(session_id, (threading.RLock(), 0))
+        _session_locks[session_id] = (lock, users + 1)
+    lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
+        with _session_locks_guard:
+            current_lock, users = _session_locks.get(session_id, (lock, 1))
+            if current_lock is lock and users <= 1:
+                _session_locks.pop(session_id, None)
+            elif current_lock is lock:
+                _session_locks[session_id] = (lock, users - 1)
+
+
+def _is_loopback(host: str | None) -> bool:
+    if not host:
+        return False
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+@app.middleware("http")
+async def protect_api(request: Request, call_next):
+    """Require a bearer token when configured or when the caller is non-local."""
+    if request.url.path.startswith("/api/"):
+        caller_is_local = _is_loopback(request.client.host if request.client else None)
+        token_required = bool(LOCAL_API_TOKEN) or not caller_is_local
+        if token_required:
+            if not LOCAL_API_TOKEN:
+                return JSONResponse(
+                    status_code=403,
+                    content={"detail": "Remote API access is disabled until LOCAL_API_TOKEN is configured"},
+                )
+            authorization = request.headers.get("authorization", "")
+            scheme, _, supplied = authorization.partition(" ")
+            if scheme.lower() != "bearer" or not hmac.compare_digest(
+                supplied,
+                LOCAL_API_TOKEN,
+            ):
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Missing or invalid local API token"},
+                )
+    return await call_next(request)
 
 
 def _config(session_id: str) -> dict:
@@ -182,6 +246,10 @@ def _account_snapshot(payload: dict) -> dict:
 @app.on_event("startup")
 def startup() -> None:
     require_trading_mode_confirmation()
+    if not _is_loopback(API_BIND_HOST) and not LOCAL_API_TOKEN:
+        raise RuntimeError(
+            "Refusing non-loopback API bind without LOCAL_API_TOKEN"
+        )
     init_db()
 
 
@@ -203,6 +271,7 @@ def health() -> dict:
             "context_compression": True,
             "context_retrieval": "sqlite_fts5",
             "context_quality_control": True,
+            "api_token_configured": bool(LOCAL_API_TOKEN),
         },
     }
 
@@ -305,7 +374,7 @@ def chat(request: ChatRequest) -> dict:
 
     graph = _get_graph()
     config = _config(request.session_id)
-    with _graph_lock:
+    with _session_guard(request.session_id):
         snapshot = graph.get_state(config)
         if snapshot and snapshot.next:
             raise HTTPException(status_code=409, detail="Resolve the pending order before sending a new message")
@@ -326,7 +395,7 @@ def decide(session_id: str, request: DecisionRequest) -> dict:
 
     graph = _get_graph()
     config = _config(session_id)
-    with _graph_lock:
+    with _session_guard(session_id):
         snapshot = graph.get_state(config)
         if not snapshot or not snapshot.next:
             raise HTTPException(status_code=409, detail="There is no pending order")
@@ -337,4 +406,4 @@ def decide(session_id: str, request: DecisionRequest) -> dict:
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run("api.app:app", host="127.0.0.1", port=8000, reload=False)
+    uvicorn.run("api.app:app", host=API_BIND_HOST, port=API_BIND_PORT, reload=False)

@@ -3,7 +3,7 @@
 
 用 DuckDuckGo（免费、无需 API key），返回标题+摘要+链接。
 """
-from duckduckgo_search import DDGS
+from ddgs import DDGS
 
 
 def search_web(query: str, max_results: int = 5) -> list[dict]:

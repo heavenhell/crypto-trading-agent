@@ -9,7 +9,7 @@ import math
 
 from config.settings import Guardrails
 from exchange import get_spot, get_futures
-from tools.daily_risk import fetch_daily_realized_pnl
+from tools.daily_risk import cached_daily_realized_pnl
 from tools.order_sizing import (
     OrderSizingError,
     margin_from_contracts,
@@ -78,7 +78,7 @@ def check_order(
 
     # 3a. 账户级日亏损熔断。读取失败时必须 fail-closed。
     try:
-        fetch_daily_pnl = daily_pnl_fetcher or fetch_daily_realized_pnl
+        fetch_daily_pnl = daily_pnl_fetcher or cached_daily_realized_pnl
         daily_pnl = float(fetch_daily_pnl())
         if not math.isfinite(daily_pnl):
             raise ValueError("已实现盈亏不是有限数字")
@@ -128,6 +128,10 @@ def _validate_action_fields(order: dict, market: str, action: str) -> str | None
                 positive_number(order.get("price"), "price")
             if order.get("side") not in {None, "long", "short"}:
                 return "合约平仓 side 只能是 long 或 short"
+            if order.get("take_profit_percent") is not None:
+                positive_number(order.get("take_profit_percent"), "take_profit_percent")
+                if order.get("side") not in {"long", "short"}:
+                    return "按百分比止盈必须明确指定 side 为 long 或 short"
     except OrderSizingError as exc:
         return str(exc)
     return None

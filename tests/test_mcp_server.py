@@ -8,7 +8,7 @@ from mcp_server.server import guardrail_policy, validate_trade_intent
 class MCPServerTests(unittest.TestCase):
     def setUp(self):
         self.daily_pnl_patch = patch(
-            "tools.guardrails.fetch_daily_realized_pnl",
+            "tools.guardrails.cached_daily_realized_pnl",
             return_value=0.0,
         )
         self.daily_pnl_patch.start()

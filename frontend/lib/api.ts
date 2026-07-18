@@ -1,9 +1,14 @@
 export const API_URL = process.env.NEXT_PUBLIC_API_URL ?? "";
+const API_TOKEN = process.env.NEXT_PUBLIC_API_TOKEN ?? "";
 
 export async function api<T>(path: string, options?: RequestInit): Promise<T> {
   const response = await fetch(`${API_URL}${path}`, {
     ...options,
-    headers: { "Content-Type": "application/json", ...options?.headers },
+    headers: {
+      "Content-Type": "application/json",
+      ...(API_TOKEN ? { Authorization: `Bearer ${API_TOKEN}` } : {}),
+      ...options?.headers,
+    },
     cache: "no-store",
   });
   if (!response.ok) {

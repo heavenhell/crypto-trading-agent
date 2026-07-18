@@ -28,9 +28,16 @@ from langgraph.graph.message import add_messages
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import interrupt, Command
 
-from config.settings import LLM_PROVIDER, LLM_CONFIG, Guardrails, TRADING_MODE
+from config.settings import (
+    LLM_PROVIDER,
+    LLM_CONFIG,
+    Guardrails,
+    TRADING_MODE,
+    require_trading_mode_confirmation,
+)
 from context_engine import get_context_engine
 from agent.mcp_registry import load_agent_mcp_tools
+from agent.order_turn_policy import current_turn_id, is_automatic_retry
 from agent.tool_call_policy import partition_tool_calls
 from tools.query_tools import (
     get_spot_ticker, get_spot_balance, get_futures_ticker,
@@ -99,8 +106,8 @@ def propose_order(
     - price: 限价单价格（现货限价单用；合约平仓时填具体价格）
     - leverage: 合约杠杆（1-20）
     - stop_loss: 合约开仓时附带的止损触发价
-    - side: 合约平仓时用 'long'/'short' 指定平哪个方向，不填则平所有方向
-    - take_profit_percent: 止盈百分比（如100表示盈利100%时触发）。
+    - side: 合约平仓时用 'long'/'short' 指定平哪个方向；按百分比止盈时必须填写
+    - take_profit_percent: 止盈百分比（如100表示盈利100%时触发），必须同时明确 side。
       ★ 传这个而不是自己算price！代码会自动根据仓位入场价+杠杆算触发价 ★
     - order_id: 现货撤单时必须提供的订单编号
     """
@@ -135,6 +142,7 @@ class TradeState(TypedDict):
     messages: Annotated[list, add_messages]
     pending_order: Optional[dict]
     last_user_query: Optional[str]
+    last_resolved_turn: Optional[str]
 
 
 SYSTEM_PROMPT = f"""你是数字货币交易助手，操作 Binance {TRADING_MODE}（现货+合约）。
@@ -178,6 +186,7 @@ SYSTEM_PROMPT = f"""你是数字货币交易助手，操作 Binance {TRADING_MOD
                 side='long', price=60000)
 - ★ 止盈 ≠ 立刻平仓！「止盈X%」意思是等盈利达到X%时自动触发平仓。
   ⚠️ 用 take_profit_percent 参数传百分比即可，不要自己算价格！
+  ⚠️ 按百分比止盈必须明确 side='long' 或 side='short'；用户未说明方向时先询问，不得默认做多。
   代码会自动根据仓位入场价和杠杆计算触发价。
   例："10倍做多，止盈100%" →
   propose_order(market='futures', action='close', symbol='BNB',
@@ -327,26 +336,9 @@ def guardrail_node(state: TradeState, config: RunnableConfig | None = None):
         else:
             extra_msgs.append(_invoke_read_tool(extra_tc, config))
 
-    # ── 自动重试检测 ──
-    # 如果上次订单处理已结束（有 ToolMessage 结果）且用户没发新消息，
-    # 说明 LLM 在自动重试 → 直接拒绝
-    from langchain_core.messages import HumanMessage
-    last_user_idx = -1
-    for i in range(len(state["messages"]) - 2, -1, -1):
-        if isinstance(state["messages"][i], HumanMessage):
-            last_user_idx = i
-            break
-    # 找到最近一次 propose_order 的 ToolMessage 回复在哪个位置
-    last_resolved_idx = -1
-    for i in range(len(state["messages"]) - 2, -1, -1):
-        m = state["messages"][i]
-        if isinstance(m, ToolMessage) and m.tool_call_id:
-            content = str(m.content)
-            if any(kw in content for kw in ("订单已执行", "下单失败", "订单被护栏拒绝", "用户否决")):
-                last_resolved_idx = i
-                break
-    if last_resolved_idx > last_user_idx:
-        # LLM 在没有用户新消息的情况下自动重试 → 拒绝
+    # 结构化自动重试检测：同一用户轮次一旦完成订单处理，不允许再次提单。
+    current_turn = current_turn_id(state["messages"])
+    if is_automatic_retry(state.get("last_resolved_turn"), current_turn):
         msg = ToolMessage(
             content="⛔ 上一笔订单已处理完毕，请等待用户下一步指示后再提交新订单。不要自动重试！",
             tool_call_id=tc["id"],
@@ -367,7 +359,11 @@ def guardrail_node(state: TradeState, config: RunnableConfig | None = None):
     if not ok:
         log_order(state.get("last_user_query", ""), order, False, reason)
         msg = ToolMessage(content=f"订单被护栏拒绝：{reason}", tool_call_id=tc["id"])
-        return {"messages": [msg] + extra_msgs, "pending_order": None}
+        return {
+            "messages": [msg] + extra_msgs,
+            "pending_order": None,
+            "last_resolved_turn": current_turn,
+        }
 
     result = {"pending_order": order}
     if extra_msgs:
@@ -411,7 +407,14 @@ def human_confirm_node(state: TradeState, config: RunnableConfig | None = None):
     get_context_engine().record_event(_session_id(config), "human_decision", "rejected", "human_approval")
     log_order(state.get("last_user_query", ""), order, True, "护栏通过", "rejected")
     msg = ToolMessage(content="用户否决了该订单，未执行。", tool_call_id=tcid)
-    return Command(goto="agent", update={"pending_order": None, "messages": [msg]})
+    return Command(
+        goto="agent",
+        update={
+            "pending_order": None,
+            "messages": [msg],
+            "last_resolved_turn": current_turn_id(state["messages"]),
+        },
+    )
 
 
 def execute_node(state: TradeState, config: RunnableConfig | None = None):
@@ -453,7 +456,11 @@ def execute_node(state: TradeState, config: RunnableConfig | None = None):
         _session_id(config), "execution", {"message": content, "order": order}, "execution"
     )
     msg = ToolMessage(content=content, tool_call_id=tcid)
-    return {"messages": [msg], "pending_order": None}
+    return {
+        "messages": [msg],
+        "pending_order": None,
+        "last_resolved_turn": current_turn_id(state["messages"]),
+    }
 
 
 def _calc_take_profit_price(symbol: str, side: str, percent: float) -> float:
@@ -465,6 +472,9 @@ def _calc_take_profit_price(symbol: str, side: str, percent: float) -> float:
 
 def _dispatch_order(order: dict):
     """把订单意图分发到具体的 trade_tools 函数。"""
+    # A long-running mainnet service must revalidate the UTC-dated phrase on
+    # every write; yesterday's environment value cannot authorize today's order.
+    require_trading_mode_confirmation()
     m, a, sym = order["market"], order["action"], order["symbol"]
 
     if m == "spot":
@@ -501,7 +511,7 @@ def _dispatch_order(order: dict):
             # 如果传了止盈百分比，代码自动算触发价（不需要 LLM 自己算）
             tp_pct = order.get("take_profit_percent")
             if tp_pct is not None:
-                price = _calc_take_profit_price(sym, order.get("side", "long"), tp_pct)
+                price = _calc_take_profit_price(sym, order.get("side"), tp_pct)
             return trade_tools.futures_close(
                 sym, order.get("side"), order.get("amount"), price)
         if a == "set_leverage":

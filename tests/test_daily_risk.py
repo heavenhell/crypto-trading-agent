@@ -5,8 +5,10 @@ import pytest
 from tools.daily_risk import (
     DailyRiskError,
     INCOME_PAGE_SIZE,
+    cached_daily_realized_pnl,
     day_window_ms,
     fetch_daily_realized_pnl,
+    reset_daily_pnl_cache,
 )
 
 
@@ -56,4 +58,52 @@ def test_malformed_income_response_fails_closed():
             exchange=Exchange(),
             now=datetime(2026, 7, 18, 12, tzinfo=timezone.utc),
             timezone_name="UTC",
+        )
+
+
+def test_successful_daily_pnl_reads_are_cached(monkeypatch):
+    reset_daily_pnl_cache()
+    monkeypatch.setattr("tools.daily_risk.Guardrails.DAILY_PNL_CACHE_SECONDS", 45)
+    clock = [100.0]
+    calls = []
+
+    def fetch():
+        calls.append(True)
+        return -12.5
+
+    assert cached_daily_realized_pnl(
+        fetcher=fetch,
+        monotonic=lambda: clock[0],
+    ) == -12.5
+    assert cached_daily_realized_pnl(
+        fetcher=fetch,
+        monotonic=lambda: clock[0],
+    ) == -12.5
+    assert len(calls) == 1
+
+    clock[0] += 46
+    assert cached_daily_realized_pnl(
+        fetcher=fetch,
+        monotonic=lambda: clock[0],
+    ) == -12.5
+    assert len(calls) == 2
+
+
+def test_expired_cache_never_masks_provider_failure(monkeypatch):
+    reset_daily_pnl_cache()
+    monkeypatch.setattr("tools.daily_risk.Guardrails.DAILY_PNL_CACHE_SECONDS", 30)
+    clock = [200.0]
+    assert cached_daily_realized_pnl(
+        fetcher=lambda: -1,
+        monotonic=lambda: clock[0],
+    ) == -1
+    clock[0] += 31
+
+    def failed():
+        raise TimeoutError("income unavailable")
+
+    with pytest.raises(TimeoutError):
+        cached_daily_realized_pnl(
+            fetcher=failed,
+            monotonic=lambda: clock[0],
         )

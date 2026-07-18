@@ -5,6 +5,7 @@ from __future__ import annotations
 import hmac
 import os
 from collections.abc import Mapping
+from datetime import datetime, timezone
 
 from dotenv import load_dotenv
 
@@ -15,8 +16,16 @@ TRADING_MODE = os.getenv("TRADING_MODE", "testnet").strip().lower()
 if TRADING_MODE not in VALID_TRADING_MODES:
     raise ValueError(f"TRADING_MODE must be one of {sorted(VALID_TRADING_MODES)}")
 
-MAINNET_CONFIRMATION_PHRASE = "I UNDERSTAND THIS USES REAL MONEY"
-_mainnet_confirmed = False
+MAINNET_CONFIRMATION_PREFIX = "I UNDERSTAND THIS USES REAL MONEY"
+_mainnet_confirmed_on: str | None = None
+
+
+def mainnet_confirmation_phrase(now: datetime | None = None) -> str:
+    """Return the UTC-dated phrase required for real-money access today."""
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    return f"{MAINNET_CONFIRMATION_PREFIX} {current.astimezone(timezone.utc).date().isoformat()}"
 
 
 def _keys_for_mode(mode: str, environ: Mapping[str, str | None]) -> tuple[dict, dict]:
@@ -39,27 +48,29 @@ def require_trading_mode_confirmation(
     interactive: bool = False,
     supplied_confirmation: str | None = None,
 ) -> None:
-    """Block all mainnet exchange access until the exact phrase is supplied."""
-    global _mainnet_confirmed
+    """Block mainnet access unless today's UTC-dated phrase is supplied."""
+    global _mainnet_confirmed_on
     if TRADING_MODE != "mainnet":
         return
-    if _mainnet_confirmed:
+    expected = mainnet_confirmation_phrase()
+    confirmation_date = expected.rsplit(" ", 1)[-1]
+    if _mainnet_confirmed_on == confirmation_date:
         return
 
     print("\n" + "!" * 72)
     print("!!! MAINNET REAL-MONEY MODE — ORDERS WILL USE REAL FUNDS !!!")
     print("!" * 72)
     if interactive:
-        provided = input(f'Type exactly "{MAINNET_CONFIRMATION_PHRASE}" to continue:\n> ').strip()
+        provided = input(f'Type exactly "{expected}" to continue:\n> ').strip()
     else:
         provided = supplied_confirmation or os.getenv("MAINNET_CONFIRMATION", "")
 
-    if not hmac.compare_digest(str(provided), MAINNET_CONFIRMATION_PHRASE):
+    if not hmac.compare_digest(str(provided), expected):
         raise RuntimeError(
-            "Mainnet startup blocked. Set MAINNET_CONFIRMATION to the exact "
-            f'phrase "{MAINNET_CONFIRMATION_PHRASE}".'
+            "Mainnet startup blocked: MAINNET_CONFIRMATION is missing, invalid, "
+            "or expired. See README for the UTC-dated confirmation format."
         )
-    _mainnet_confirmed = True
+    _mainnet_confirmed_on = confirmation_date
 
 
 class Guardrails:
@@ -67,6 +78,7 @@ class Guardrails:
     MAX_LEVERAGE = int(os.getenv("MAX_LEVERAGE", "20"))
     MAX_DAILY_LOSS_USDT = float(os.getenv("MAX_DAILY_LOSS_USDT", "50"))
     DAILY_LOSS_TIMEZONE = os.getenv("DAILY_LOSS_TIMEZONE", "UTC").strip() or "UTC"
+    DAILY_PNL_CACHE_SECONDS = int(os.getenv("DAILY_PNL_CACHE_SECONDS", "45"))
     ALLOWED_SYMBOLS = {"BTC", "ETH", "BNB"}
     MARGIN_MODE = "isolated"
     REQUIRE_CONFIRM_ALL_WRITES = True
@@ -78,6 +90,8 @@ if Guardrails.MAX_LEVERAGE <= 0:
     raise ValueError("MAX_LEVERAGE must be positive")
 if Guardrails.MAX_DAILY_LOSS_USDT <= 0:
     raise ValueError("MAX_DAILY_LOSS_USDT must be positive")
+if not 0 <= Guardrails.DAILY_PNL_CACHE_SECONDS <= 60:
+    raise ValueError("DAILY_PNL_CACHE_SECONDS must be between 0 and 60")
 
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "openai")
 LLM_CONFIG = {
@@ -100,3 +114,7 @@ FEISHU_WEBHOOK_SECRET = os.getenv("FEISHU_WEBHOOK_SECRET", "")
 FEISHU_VERIFICATION_TOKEN = os.getenv("FEISHU_VERIFICATION_TOKEN", "")
 FEISHU_BIND_HOST = os.getenv("FEISHU_BIND_HOST", "127.0.0.1").strip() or "127.0.0.1"
 FEISHU_BIND_PORT = int(os.getenv("FEISHU_BIND_PORT", "8000"))
+
+API_BIND_HOST = os.getenv("API_BIND_HOST", "127.0.0.1").strip() or "127.0.0.1"
+API_BIND_PORT = int(os.getenv("API_BIND_PORT", "8000"))
+LOCAL_API_TOKEN = os.getenv("LOCAL_API_TOKEN", "").strip()

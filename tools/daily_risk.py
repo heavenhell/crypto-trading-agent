@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
+import threading
+import time
+from collections.abc import Callable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from config.settings import Guardrails
@@ -11,6 +14,10 @@ from exchange import get_futures
 
 MAX_INCOME_PAGES = 20
 INCOME_PAGE_SIZE = 1000
+_cache_lock = threading.Lock()
+_cache_day_start_ms: int | None = None
+_cache_expires_at = 0.0
+_cache_value: float | None = None
 
 
 class DailyRiskError(ValueError):
@@ -92,3 +99,47 @@ def fetch_daily_realized_pnl(
             return float(total)
 
     raise DailyRiskError("Binance income history 超过安全分页上限，拒绝低估日亏损")
+
+
+def cached_daily_realized_pnl(
+    *,
+    fetcher: Callable[[], float] | None = None,
+    monotonic: Callable[[], float] = time.monotonic,
+) -> float:
+    """Return a short-lived successful USD-M PnL read.
+
+    Errors are never cached and an expired value is never used as fallback, so
+    provider failures remain fail-closed. The risk-day key prevents a value from
+    leaking across the configured daily boundary.
+    """
+    ttl = Guardrails.DAILY_PNL_CACHE_SECONDS
+    if ttl == 0:
+        return float((fetcher or fetch_daily_realized_pnl)())
+
+    day_start_ms, _ = day_window_ms()
+    now = monotonic()
+    global _cache_day_start_ms, _cache_expires_at, _cache_value
+    with _cache_lock:
+        if (
+            _cache_value is not None
+            and _cache_day_start_ms == day_start_ms
+            and now < _cache_expires_at
+        ):
+            return _cache_value
+
+        # Keep the lock while refreshing so simultaneous order proposals cannot
+        # stampede Binance. A failed refresh leaves no usable stale fallback.
+        value = float((fetcher or fetch_daily_realized_pnl)())
+        _cache_day_start_ms = day_start_ms
+        _cache_expires_at = monotonic() + ttl
+        _cache_value = value
+        return value
+
+
+def reset_daily_pnl_cache() -> None:
+    """Clear process-local cache state (used by tests and operational reloads)."""
+    global _cache_day_start_ms, _cache_expires_at, _cache_value
+    with _cache_lock:
+        _cache_day_start_ms = None
+        _cache_expires_at = 0.0
+        _cache_value = None

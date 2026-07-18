@@ -95,11 +95,13 @@ Alternative.me、Santiment、新闻搜索和上下文检索。上下文使用 SQ
 
 1. testnet 充分验证：各类下单、日亏熔断、护栏拦截、确认/否决都跑通几十上百次。
 2. 复查 `config/settings.py` 护栏值是否符合你的真实风险承受。
-3. mainnet 使用独立的 `BINANCE_*_MAINNET_*` 变量；启动时必须提供精确确认短语
-   `I UNDERSTAND THIS USES REAL MONEY`，否则交易所访问会被拒绝。
+3. mainnet 使用独立的 `BINANCE_*_MAINNET_*` 变量；启动时必须提供包含当天 UTC 日期的短语
+   `I UNDERSTAND THIS USES REAL MONEY YYYY-MM-DD`。短语跨 UTC 日自动失效，
+   每次写操作都会重新检查，错误信息不会回显当天完整短语。
 4. mainnet key 权限最小化：**只开"现货+合约交易"，绝不开提现权限**；绑定 IP 白名单。
 5. 当前日亏熔断的数据源是 Binance USDⓈ-M `REALIZED_PNL`；如果 mainnet 还要做现货交易，
-   必须另行补齐并验证现货成本基础与已实现盈亏统计。
+   必须另行补齐并验证现货成本基础与已实现盈亏统计。成功读取会缓存
+   `DAILY_PNL_CACHE_SECONDS`（默认45秒）；错误不缓存，过期刷新失败仍 fail-closed。
 6. 增加账户级紧急停止机制（kill switch / 一键禁止开仓），并从最小金额开始人工盯盘。
 7. 合约带杠杆，亏损可超本金。务必清楚自己在做什么。
 
@@ -108,6 +110,13 @@ Alternative.me、Santiment、新闻搜索和上下文检索。上下文使用 SQ
 飞书入站事件必须配置 `FEISHU_VERIFICATION_TOKEN`，否则服务拒绝启动；默认只监听
 `127.0.0.1`。如果需要公网事件回调，请放在 HTTPS 反向代理和防火墙之后。自定义机器人
 出站 webhook 建议同时配置 `FEISHU_WEBHOOK_SECRET` 开启签名。
+
+## 本地 API 安全
+
+API 默认仅监听 `127.0.0.1`。设置 `LOCAL_API_TOKEN` 后，所有 `/api/*` 请求都必须携带
+`Authorization: Bearer <token>`；前端需同步设置 `NEXT_PUBLIC_API_TOKEN`。任何非本机调用
+在没有 Token 时都会被拒绝，配置非本机 `API_BIND_HOST` 却未设置 Token 时服务拒绝启动。
+该 Token 是单用户部署边界，不是多用户账号体系；不要把携带共享 Token 的前端公开托管。
 
 ## 目录结构
 

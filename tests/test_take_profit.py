@@ -53,3 +53,14 @@ def test_take_profit_refuses_precision_failure():
     })
     with pytest.raises(TakeProfitError, match="tick size"):
         calculate_take_profit_price(exchange, "BTC", "long", 10)
+
+
+def test_take_profit_refuses_ambiguous_side():
+    exchange = FakeExchange({
+        "side": "long",
+        "contracts": 1,
+        "entryPrice": 100,
+        "leverage": 5,
+    })
+    with pytest.raises(TakeProfitError):
+        calculate_take_profit_price(exchange, "BTC", None, 10)

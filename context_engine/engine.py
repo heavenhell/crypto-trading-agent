@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable
 
 from langchain_core.messages import BaseMessage, HumanMessage
@@ -26,6 +27,7 @@ class ContextEngine:
         self.max_prompt_tokens = int(os.getenv("CONTEXT_MAX_PROMPT_TOKENS", "4200"))
         self.recent_items = int(os.getenv("CONTEXT_RECENT_ITEMS", "14"))
         self.compact_after_items = int(os.getenv("CONTEXT_COMPACT_AFTER_ITEMS", "36"))
+        self.external_ttl_seconds = int(os.getenv("CONTEXT_EXTERNAL_TTL_SECONDS", "21600"))
 
     def record(
         self,
@@ -41,10 +43,11 @@ class ContextEngine:
         pinned: bool = False,
         special_event: str | None = None,
         metadata: dict[str, Any] | None = None,
+        trust_state: str = "trusted",
+        ttl_seconds: int | None = None,
     ) -> int:
         raw_content = str(content).strip()
         event = special_event or classify_special_event(raw_content, kind)
-        should_pin = pinned or bool(event) or kind in {"order", "guardrail", "human_decision", "execution"}
         quality, flags = quality_score(
             source=source,
             content=raw_content,
@@ -52,6 +55,24 @@ class ContextEngine:
             source_timestamp=source_timestamp,
             metadata=metadata,
         )
+        quarantined = "possible_prompt_injection" in flags
+        if quarantined:
+            trust_state = "quarantined"
+        if trust_state not in {"trusted", "untrusted_external", "promoted", "quarantined"}:
+            raise ValueError(f"Unsupported context trust state: {trust_state}")
+        is_durable = trust_state in {"trusted", "promoted"} and not quarantined
+        should_pin = is_durable and (
+            pinned or bool(event) or kind in {"order", "guardrail", "human_decision", "execution"}
+        )
+        if ttl_seconds is None and trust_state == "untrusted_external":
+            ttl_seconds = self.external_ttl_seconds
+        expires_at = None
+        if ttl_seconds is not None:
+            if ttl_seconds <= 0:
+                raise ValueError("Context TTL must be positive")
+            expires_at = (
+                datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds)
+            ).isoformat()
         item_id = self.store.add_item(
             {
                 "session_id": session_id,
@@ -68,6 +89,9 @@ class ContextEngine:
                 "quality": quality,
                 "pinned": should_pin,
                 "special_event": event,
+                "trust_state": trust_state,
+                "quarantined": quarantined,
+                "expires_at": expires_at,
                 "quality_flags": flags,
                 "metadata": metadata or {},
             }
@@ -75,7 +99,15 @@ class ContextEngine:
         self.maybe_compact(session_id)
         return item_id
 
-    def record_message(self, session_id: str, role: str, content: str) -> int:
+    def record_message(
+        self,
+        session_id: str,
+        role: str,
+        content: str,
+        *,
+        trust_state: str = "trusted",
+        ttl_seconds: int | None = None,
+    ) -> int:
         return self.record(
             session_id,
             role=role,
@@ -83,6 +115,8 @@ class ContextEngine:
             kind="message",
             source="user" if role == "user" else "assistant",
             importance=0.65 if role == "user" else 0.5,
+            trust_state=trust_state,
+            ttl_seconds=ttl_seconds,
         )
 
     def record_event(self, session_id: str, kind: str, payload: Any, source: str) -> int:
@@ -168,23 +202,27 @@ class ContextEngine:
 
     @staticmethod
     def message_window(messages: list[BaseMessage], max_chars: int = 18000) -> list[BaseMessage]:
-        """Keep a valid recent conversation window; persistent recall covers older turns."""
+        """Keep only the current turn; vetted persistence supplies older context.
+
+        Starting at the latest human message preserves the AI-tool-result protocol
+        during one tool loop while preventing old untrusted ToolMessages from
+        bypassing the persistent-context trust filters on later turns.
+        """
         if not messages:
             return []
-        total = 0
-        start = len(messages) - 1
-        for index in range(len(messages) - 1, -1, -1):
-            content = str(getattr(messages[index], "content", ""))
-            total += len(content)
-            if total > max_chars:
-                break
-            start = index
-        # Avoid beginning with orphan ToolMessages/AI tool results.
-        for index in range(start, len(messages)):
-            if isinstance(messages[index], HumanMessage):
-                start = index
-                break
+        start = next(
+            (index for index in range(len(messages) - 1, -1, -1)
+             if isinstance(messages[index], HumanMessage)),
+            len(messages) - 1,
+        )
+        # A valid tool protocol is more important than hard character clipping:
+        # dropping the AI tool call or one ToolMessage makes provider APIs reject
+        # the request. The caller already bounds each user/tool payload.
         return messages[start:]
+
+    def promote(self, session_id: str, item_id: int) -> bool:
+        """Durably promote a reviewed external item; quarantined items stay blocked."""
+        return self.store.promote(session_id, item_id)
 
     def stats(self, session_id: str) -> dict[str, Any]:
         return self.store.stats(session_id)

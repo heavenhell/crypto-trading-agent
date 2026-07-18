@@ -1,155 +1,168 @@
-"""
-飞书自定义机器人 —— 在飞书群聊里和交易 agent 对话。
+"""Read-only Feishu bridge with authenticated inbound callbacks."""
 
-启动：python web/feishu_bot.py
-监听地址：http://localhost:8000/feishu/webhook
+from __future__ import annotations
 
-配置：
-  1. 在飞书群 → 设置 → 群机器人 → 添加自定义机器人
-  2. 复制 webhook URL → 填入 .env 的 FEISHU_WEBHOOK_URL
-  3. (可选) 设置出站 webhook → 指向 http://<你的IP>:8000/feishu/webhook
-
-安全限制：
-  - 飞书群聊仅支持只读查询（行情/余额/TK/情绪）
-  - 下单操作会提示用户去 Web 界面或 CLI 确认
-"""
-
-import sys
-import os
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-
+import base64
+import hashlib
+import hmac
 import json
 import logging
+import os
+import sys
 import threading
+import time
 from urllib.request import Request, urlopen
 
-from flask import Flask, request, jsonify
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from flask import Flask, jsonify, request
 from langchain_core.messages import HumanMessage
 
-from config.settings import FEISHU_WEBHOOK_URL
-from agent.trade_agent import build_graph
+from config.settings import (
+    FEISHU_BIND_HOST,
+    FEISHU_BIND_PORT,
+    FEISHU_VERIFICATION_TOKEN,
+    FEISHU_WEBHOOK_SECRET,
+    FEISHU_WEBHOOK_URL,
+    require_trading_mode_confirmation,
+)
 
 logger = logging.getLogger(__name__)
-
 app = Flask(__name__)
-graph = None  # 延迟初始化
+graph = None
 
 
 def get_graph():
     global graph
     if graph is None:
+        # Keep module import and authenticated health/callback validation free
+        # from LLM credentials. Build the trading graph only for a real message.
+        from agent.trade_agent import build_graph
+
         graph = build_graph()
     return graph
 
 
-# ==================== 飞书 webhook 发送 ====================
+def _outbound_signature(timestamp: int) -> str:
+    """Create the signature required by a secured custom-bot webhook."""
+    string_to_sign = f"{timestamp}\n{FEISHU_WEBHOOK_SECRET}".encode("utf-8")
+    digest = hmac.new(string_to_sign, digestmod=hashlib.sha256).digest()
+    return base64.b64encode(digest).decode("ascii")
+
 
 def send_feishu_text(text: str) -> bool:
-    """向飞书群发送文本消息。"""
     if not FEISHU_WEBHOOK_URL:
         logger.warning("未配置 FEISHU_WEBHOOK_URL，无法发送飞书消息")
         return False
-    payload = json.dumps({
+    payload: dict = {
         "msg_type": "text",
         "content": {"text": text},
-    }).encode("utf-8")
+    }
+    if FEISHU_WEBHOOK_SECRET:
+        timestamp = int(time.time())
+        payload.update({
+            "timestamp": str(timestamp),
+            "sign": _outbound_signature(timestamp),
+        })
     try:
         req = Request(
             FEISHU_WEBHOOK_URL,
-            data=payload,
+            data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json"},
         )
-        with urlopen(req, timeout=10) as resp:
-            result = json.loads(resp.read().decode())
-            if result.get("StatusCode") == 0:
+        with urlopen(req, timeout=10) as response:
+            result = json.loads(response.read().decode())
+            if result.get("StatusCode") == 0 or result.get("code") == 0:
                 return True
             logger.warning("飞书发送失败: %s", result)
-            return False
-    except Exception as e:
-        logger.warning("飞书发送异常: %s", e)
+    except Exception:
+        logger.exception("飞书发送异常")
+    return False
+
+
+def _callback_token(data: dict) -> str:
+    header = data.get("header")
+    if isinstance(header, dict) and header.get("token"):
+        return str(header["token"])
+    return str(data.get("token") or "")
+
+
+def _verify_callback(data: dict) -> bool:
+    if not FEISHU_VERIFICATION_TOKEN:
         return False
+    return hmac.compare_digest(_callback_token(data), FEISHU_VERIFICATION_TOKEN)
 
 
-# ==================== Agent 调用 ====================
+def _message_payload(data: dict) -> tuple[str, str]:
+    """Return (text, stable privacy-preserving session id) for v1/v2 callbacks."""
+    event = data.get("event")
+    if isinstance(event, dict) and isinstance(event.get("message"), dict):
+        message = event["message"]
+        msg_type = str(message.get("message_type") or "text")
+        raw_content = message.get("content") or "{}"
+        try:
+            content = json.loads(raw_content) if isinstance(raw_content, str) else raw_content
+        except json.JSONDecodeError:
+            content = {}
+        user_text = str(content.get("text") or "") if msg_type == "text" else ""
+        sender = event.get("sender") if isinstance(event.get("sender"), dict) else {}
+        sender_id = sender.get("sender_id") if isinstance(sender.get("sender_id"), dict) else {}
+        identity = (
+            message.get("chat_id")
+            or sender_id.get("open_id")
+            or sender_id.get("user_id")
+            or data.get("event_id")
+            or "unknown"
+        )
+    else:
+        msg_type = str(data.get("msg_type") or "text")
+        content = data.get("content") if isinstance(data.get("content"), dict) else {}
+        user_text = str(content.get("text") or "") if msg_type == "text" else ""
+        identity = data.get("open_id") or data.get("chat_id") or "legacy"
 
-def run_agent(user_text: str) -> str:
-    """调用 agent 处理用户输入，返回 AI 回复文本。"""
+    digest = hashlib.sha256(str(identity).encode("utf-8")).hexdigest()[:24]
+    return user_text.strip(), f"feishu-{digest}"
+
+
+def run_agent(user_text: str, session_id: str) -> str:
     try:
-        g = get_graph()
-        result = g.invoke(
+        result = get_graph().invoke(
             {
                 "messages": [HumanMessage(content=user_text)],
                 "last_user_query": user_text,
                 "pending_order": None,
             },
-            {"configurable": {"thread_id": "feishu-session"}},
+            {"configurable": {"thread_id": session_id}},
         )
-
-        # 如果有人工确认中断 → 飞书群不允许下单，直接告知
         if "__interrupt__" in result:
             return (
-                "检测到下单意图。出于安全考虑，飞书群聊不支持直接下单。\n"
-                "请在 Web 界面 (http://localhost:7860) 或 CLI (python main.py) 进行交易操作。"
+                "检测到下单意图。飞书仅支持只读查询；"
+                "请在本机 Web 界面或 CLI 完成人工确认。"
             )
-
-        # 提取 AI 回复
-        for m in reversed(result.get("messages", [])):
-            if getattr(m, "type", None) == "ai" and m.content:
-                return m.content
-
+        for message in reversed(result.get("messages", [])):
+            if getattr(message, "type", None) == "ai" and message.content:
+                return str(message.content)
         return "(无回复)"
-
-    except Exception as e:
+    except Exception as exc:
         logger.exception("Agent 处理失败")
-        return f"Agent 处理出错: {e}"
+        return f"Agent 处理出错: {exc}"
 
-
-# ==================== Flask 路由 ====================
 
 @app.route("/feishu/webhook", methods=["POST"])
 def feishu_webhook():
-    """
-    接收飞书出站 webhook 消息。
-    飞书 POST 过来的格式：
-    {
-      "timestamp": "...",
-      "sign": "...",
-      "msg_type": "text",
-      "content": {"text": "用户发的内容"}
-    }
-    """
-    data = request.get_json(silent=True) or {}
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not _verify_callback(data):
+        return jsonify({"status": "unauthorized"}), 401
 
-    # 飞书 URL 验证（首次配置时飞书会发 challenge）
     if "challenge" in data:
         return jsonify({"challenge": data["challenge"]})
 
-    # 提取用户文本
-    msg_type = data.get("msg_type", "text")
-    if msg_type == "text":
-        user_text = data.get("content", {}).get("text", "")
-    elif msg_type == "post":
-        # 富文本消息
-        post = data.get("content", {}).get("post", {})
-        parts = []
-        for para in post.get("zh_cn", {}).get("content", [[]])[0] if post else []:
-            for seg in para if isinstance(para, list) else [para]:
-                if isinstance(seg, dict) and seg.get("tag") == "text":
-                    parts.append(seg.get("text", ""))
-        user_text = "".join(parts) if parts else ""
-    else:
+    user_text, session_id = _message_payload(data)
+    if not user_text:
         return jsonify({"status": "ignored"})
 
-    user_text = user_text.strip()
-    if not user_text:
-        return jsonify({"status": "empty"})
-
-    logger.info("飞书收到: %s", user_text[:200])
-
-    # 异步处理：先回 200，再处理+回复（避免飞书超时重试）
     def _process():
-        reply = run_agent(user_text)
-        # 飞书文本限制 20000 字符，超了就截断
+        reply = run_agent(user_text, session_id)
         if len(reply) > 19000:
             reply = reply[:19000] + "\n...(内容过长已截断)"
         send_feishu_text(reply)
@@ -160,25 +173,23 @@ def feishu_webhook():
 
 @app.route("/health", methods=["GET"])
 def health():
-    return jsonify({"status": "ok"})
+    return jsonify({
+        "status": "ok",
+        "inbound_auth": bool(FEISHU_VERIFICATION_TOKEN),
+        "bind_host": FEISHU_BIND_HOST,
+    })
 
-
-# ==================== 主函数 ====================
 
 def main():
-    if not FEISHU_WEBHOOK_URL:
-        print("=" * 55)
-        print("⚠️  未配置 FEISHU_WEBHOOK_URL")
-        print("   在 .env 中设置 FEISHU_WEBHOOK_URL=你的飞书webhook地址")
-        print("   飞书群 → 设置 → 群机器人 → 添加自定义机器人 → 复制webhook")
-        print("=" * 55)
-        print()
-
-    print("飞书机器人服务启动: http://0.0.0.0:8000")
-    print("Webhook 端点: POST /feishu/webhook")
-    print("健康检查:     GET  /health")
-    print()
-    app.run(host="0.0.0.0", port=8000, debug=False)
+    require_trading_mode_confirmation()
+    if not FEISHU_VERIFICATION_TOKEN:
+        raise RuntimeError(
+            "拒绝启动：必须配置 FEISHU_VERIFICATION_TOKEN 验证入站事件来源"
+        )
+    if FEISHU_BIND_HOST not in {"127.0.0.1", "localhost", "::1"}:
+        print("⚠️ 飞书服务正在非本机地址监听；请确保前方是 HTTPS 反向代理和防火墙。")
+    print(f"飞书机器人服务启动: http://{FEISHU_BIND_HOST}:{FEISHU_BIND_PORT}")
+    app.run(host=FEISHU_BIND_HOST, port=FEISHU_BIND_PORT, debug=False)
 
 
 if __name__ == "__main__":

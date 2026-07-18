@@ -10,3 +10,7 @@ class ChatRequest(BaseModel):
 
 class DecisionRequest(BaseModel):
     decision: Literal["approve", "reject"]
+
+
+class ContextPromotionRequest(BaseModel):
+    confirmation: Literal["promote"]

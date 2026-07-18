@@ -28,7 +28,7 @@ from langgraph.graph.message import add_messages
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.types import interrupt, Command
 
-from config.settings import LLM_PROVIDER, LLM_CONFIG, Guardrails
+from config.settings import LLM_PROVIDER, LLM_CONFIG, Guardrails, TRADING_MODE
 from context_engine import get_context_engine
 from agent.mcp_registry import load_agent_mcp_tools
 from agent.tool_call_policy import partition_tool_calls
@@ -38,6 +38,7 @@ from tools.query_tools import (
 )
 from tools.guardrails import check_order, needs_confirmation
 from tools.order_sizing import contracts_from_margin
+from tools.take_profit import calculate_take_profit_price
 from tools import trade_tools
 from tools.trade_tools import set_leverage_tool, futures_cancel
 from tools.market_data import (
@@ -48,7 +49,7 @@ from tools.technical_analysis import (
     analyze_ma, analyze_rsi, analyze_macd, analyze_bollinger,
 )
 from tools.web_search import search_web
-from tools.order_store import init_db, log_order
+from tools.order_store import init_db, log_order, update_order
 
 logger = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[1]
@@ -136,7 +137,7 @@ class TradeState(TypedDict):
     last_user_query: Optional[str]
 
 
-SYSTEM_PROMPT = f"""你是数字货币交易助手，操作 Binance testnet（现货+合约）。
+SYSTEM_PROMPT = f"""你是数字货币交易助手，操作 Binance {TRADING_MODE}（现货+合约）。
 风控限制（硬护栏，由代码执行，你无需自己判断）：
   本金≤{Guardrails.MAX_ORDER_USDT} USDT（注意是本金！不是名义价值！），
   杠杆≤{Guardrails.MAX_LEVERAGE}x，只允许 {Guardrails.ALLOWED_SYMBOLS}，合约逐仓。
@@ -229,10 +230,18 @@ def agent_node(state: TradeState, config: RunnableConfig | None = None):
     context_block = engine.build_context(session_id, query)
     if context_block:
         prompt_messages.append(SystemMessage(content=context_block))
-    prompt_messages.extend(engine.message_window(msgs))
+    current_turn = engine.message_window(msgs)
+    prompt_messages.extend(current_turn)
     response = llm.invoke(prompt_messages)
+    derived_from_tool = any(isinstance(message, ToolMessage) for message in current_turn)
     if response.content:
-        engine.record_message(session_id, "assistant", str(response.content))
+        engine.record_message(
+            session_id,
+            "assistant",
+            str(response.content),
+            trust_state="untrusted_external" if derived_from_tool else "trusted",
+            ttl_seconds=engine.external_ttl_seconds if derived_from_tool else None,
+        )
     elif response.tool_calls:
         engine.record(
             session_id,
@@ -282,6 +291,8 @@ def _invoke_read_tool(tc: dict, config: RunnableConfig | None = None) -> ToolMes
         source=source,
         importance=0.6,
         metadata={"tool": tc["name"], "error": str(result).startswith("查询出错")},
+        trust_state="untrusted_external",
+        ttl_seconds=get_context_engine().external_ttl_seconds,
     )
     return ToolMessage(content=str(result), tool_call_id=tc["id"])
 
@@ -383,7 +394,19 @@ def human_confirm_node(state: TradeState, config: RunnableConfig | None = None):
     tcid = order["_tool_call_id"]
     if str(decision).lower().strip() in {"approve", "yes", "y", "确认", "是"}:
         get_context_engine().record_event(_session_id(config), "human_decision", "approved", "human_approval")
-        return Command(goto="execute")
+        audit_order = {key: value for key, value in order.items() if not key.startswith("_")}
+        audit_id = log_order(
+            state.get("last_user_query", ""),
+            audit_order,
+            True,
+            "护栏通过",
+            "approved",
+            status="executing",
+        )
+        return Command(
+            goto="execute",
+            update={"pending_order": {**order, "_audit_id": audit_id}},
+        )
     # 否决
     get_context_engine().record_event(_session_id(config), "human_decision", "rejected", "human_approval")
     log_order(state.get("last_user_query", ""), order, True, "护栏通过", "rejected")
@@ -395,15 +418,37 @@ def execute_node(state: TradeState, config: RunnableConfig | None = None):
     """真正下单。只有护栏通过 + 人工批准才会到这里。"""
     order = state["pending_order"]
     tcid = order["_tool_call_id"]
+    audit_id = order.get("_audit_id")
     try:
         result = _dispatch_order(order)
-        log_order(state.get("last_user_query", ""), order, True, "护栏通过",
-                  "approved", result)
         content = f"✅ 订单已执行：{result}"
+        execution_status = "executed"
+        execution_result = result
     except Exception as e:
         content = f"❌ 下单失败：{e}"
-        log_order(state.get("last_user_query", ""), order, True, "护栏通过",
-                  "approved", {"error": str(e)})
+        execution_status = "failed"
+        execution_result = {"error": str(e)}
+    try:
+        if audit_id is not None:
+            update_order(
+                audit_id,
+                status=execution_status,
+                human_decision="approved",
+                execution_result=execution_result,
+            )
+        else:
+            log_order(
+                state.get("last_user_query", ""),
+                {key: value for key, value in order.items() if not key.startswith("_")},
+                True,
+                "护栏通过",
+                "approved",
+                execution_result,
+                status=execution_status,
+            )
+    except Exception as audit_exc:
+        logger.exception("订单执行后审计更新失败")
+        content += f"\n⚠️ 审计更新失败：{audit_exc}"
     get_context_engine().record_event(
         _session_id(config), "execution", {"message": content, "order": order}, "execution"
     )
@@ -412,29 +457,10 @@ def execute_node(state: TradeState, config: RunnableConfig | None = None):
 
 
 def _calc_take_profit_price(symbol: str, side: str, percent: float) -> float:
-    """根据仓位入场价和杠杆计算止盈触发价。LLM 不需要自己算。"""
+    """根据可靠仓位杠杆和交易对 tick size 计算止盈触发价。"""
     from exchange import get_futures
-    ex = get_futures()
-    sym = symbol.upper().split("/")[0].split(":")[0]
-    sym = f"{sym}/USDT:USDT"
-    positions = ex.fetch_positions([sym])
-    for p in positions:
-        if abs(float(p.get("contracts") or 0)) <= 0:
-            continue
-        if side and p.get("side") != side:
-            continue
-        entry = float(p.get("entryPrice") or 0)
-        # Binance 不直接返回 leverage，用 initialMarginPercentage 反算
-        imp = p.get("initialMarginPercentage")
-        leverage = round(1.0 / imp) if imp and imp > 0 else 1
-        if entry <= 0:
-            continue
-        multiplier = 1 + (percent / 100.0) / leverage
-        if p.get("side") == "short":
-            multiplier = 1 - (percent / 100.0) / leverage
-        price = entry * multiplier
-        return round(price, 2)
-    raise ValueError(f"找不到 {symbol} 的 {side} 仓位，无法计算止盈价。请先开仓。")
+
+    return calculate_take_profit_price(get_futures(), symbol, side, percent)
 
 
 def _dispatch_order(order: dict):

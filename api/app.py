@@ -23,8 +23,12 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from api.schemas import ChatRequest, DecisionRequest
-from config.settings import Guardrails, TRADING_MODE
+from api.schemas import ChatRequest, ContextPromotionRequest, DecisionRequest
+from config.settings import (
+    Guardrails,
+    TRADING_MODE,
+    require_trading_mode_confirmation,
+)
 from context_engine import get_context_engine
 from tools.order_store import init_db, recent_orders
 
@@ -177,6 +181,7 @@ def _account_snapshot(payload: dict) -> dict:
 
 @app.on_event("startup")
 def startup() -> None:
+    require_trading_mode_confirmation()
     init_db()
 
 
@@ -188,6 +193,7 @@ def health() -> dict:
         "guardrails": {
             "max_order_usdt": Guardrails.MAX_ORDER_USDT,
             "max_leverage": Guardrails.MAX_LEVERAGE,
+            "max_daily_loss_usdt": Guardrails.MAX_DAILY_LOSS_USDT,
             "allowed_symbols": sorted(Guardrails.ALLOWED_SYMBOLS),
             "confirmation_required": Guardrails.REQUIRE_CONFIRM_ALL_WRITES,
         },
@@ -206,6 +212,26 @@ def context_stats(session_id: str) -> dict:
     if not 8 <= len(session_id) <= 128:
         raise HTTPException(status_code=400, detail="Invalid session id")
     return get_context_engine().stats(session_id)
+
+
+@app.post("/api/context/{session_id}/items/{item_id}/promote")
+def promote_context_item(
+    session_id: str,
+    item_id: int,
+    request: ContextPromotionRequest,
+) -> dict:
+    """Promote reviewed external context; the explicit body prevents accidental writes."""
+    if not 8 <= len(session_id) <= 128:
+        raise HTTPException(status_code=400, detail="Invalid session id")
+    engine = get_context_engine()
+    item = engine.store.get_item(session_id, item_id)
+    if not item:
+        raise HTTPException(status_code=404, detail="Context item not found")
+    if item["quarantined"]:
+        raise HTTPException(status_code=409, detail="Quarantined context cannot be promoted")
+    if not engine.promote(session_id, item_id):
+        raise HTTPException(status_code=409, detail="Context item could not be promoted")
+    return {"status": "promoted", "item_id": item_id}
 
 
 @app.get("/api/market/{symbol}/candles")

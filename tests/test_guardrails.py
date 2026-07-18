@@ -4,6 +4,11 @@ from config.settings import Guardrails
 from tools.guardrails import check_order
 
 
+@pytest.fixture(autouse=True)
+def no_real_daily_pnl_call(monkeypatch):
+    monkeypatch.setattr("tools.guardrails.fetch_daily_realized_pnl", lambda: 0.0)
+
+
 def test_amount_usdt_is_futures_margin_without_fetching_price():
     def unexpected_fetch(_market: str, _base: str):
         raise AssertionError("amount_usdt path must not fetch a market price")
@@ -153,3 +158,50 @@ def test_core_limits_reject_invalid_orders(order, expected_fragment):
     passed, reason = check_order(order)
     assert not passed
     assert expected_fragment in reason
+
+
+def test_daily_loss_limit_blocks_new_risk():
+    passed, reason = check_order(
+        {
+            "market": "futures",
+            "action": "open_long",
+            "symbol": "BTC",
+            "amount_usdt": 10,
+            "leverage": 2,
+        },
+        daily_pnl_fetcher=lambda: -Guardrails.MAX_DAILY_LOSS_USDT,
+    )
+    assert not passed
+    assert "熔断" in reason
+
+
+def test_daily_pnl_failure_is_fail_closed():
+    def failed():
+        raise TimeoutError("income endpoint unavailable")
+
+    passed, reason = check_order(
+        {
+            "market": "spot",
+            "action": "buy",
+            "symbol": "BTC",
+            "amount_usdt": 10,
+        },
+        daily_pnl_fetcher=failed,
+    )
+    assert not passed
+    assert "停止新增风险" in reason
+
+
+@pytest.mark.parametrize(
+    ("market", "action"),
+    [("futures", "close"), ("futures", "cancel"), ("spot", "cancel")],
+)
+def test_daily_loss_does_not_block_risk_reducing_actions(market, action):
+    order = {"market": market, "action": action, "symbol": "BTC"}
+    if action == "cancel" and market == "spot":
+        order["order_id"] = "123"
+    passed, reason = check_order(
+        order,
+        daily_pnl_fetcher=lambda: -10_000,
+    )
+    assert passed, reason

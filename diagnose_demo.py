@@ -1,66 +1,52 @@
+"""Diagnose the shared Binance Demo Trading configuration.
+
+This script is read-only. It reuses the same exchange factories as the Agent,
+so a successful diagnosis exercises the exact endpoint configuration used by
+production code. The process exits non-zero if either market is unavailable.
 """
-Demo 端点诊断脚本 —— 打印实际请求 URL，帮助定位连接问题。
-python diagnose_demo.py
-把完整输出贴出来即可定位。
-"""
+import sys
+from collections.abc import Callable
+
 import ccxt
-from config.settings import SPOT_KEYS, FUTURES_KEYS
 
-DEMO_SPOT_URL = "https://demo-api.binance.com"
-DEMO_FAPI_URL = "https://demo-fapi.binance.com"
+from exchange import demo_api_urls, make_futures_exchange, make_spot_exchange
 
-print("ccxt 版本:", ccxt.__version__)
-print("=" * 60)
 
-# ---------- 现货 ----------
-print("\n【现货】尝试连接 demo-api.binance.com")
-try:
-    ex = ccxt.binance({
-        "apiKey": SPOT_KEYS["apiKey"],
-        "secret": SPOT_KEYS["secret"],
-        "enableRateLimit": True,
-        "options": {"defaultType": "spot", "adjustForTimeDifference": True},
-    })
-    ex.urls["api"]["public"] = DEMO_SPOT_URL + "/api/v3"
-    ex.urls["api"]["private"] = DEMO_SPOT_URL + "/api/v3"
-    ex.options["fetchCurrencies"] = False
-    ex.has["fetchCurrencies"] = False
-    ex.load_markets()
-    print("  load_markets ✓")
-    bal = ex.fetch_balance()
-    usdt = bal.get("USDT", {}).get("free", 0)
-    print(f"  fetch_balance ✓  USDT可用: {usdt}")
-except Exception as e:
-    print(f"  ✗ {type(e).__name__}: {e}")
-    # 打印它实际用的 URL，便于排查
+def _diagnose(
+    label: str,
+    factory: Callable[[], object],
+    symbol: str,
+) -> bool:
+    print(f"\n[{label}] checking {symbol}")
     try:
-        print("  当前 public URL:", ex.urls['api'].get('public'))
-        print("  当前 private URL:", ex.urls['api'].get('private'))
-    except Exception:
-        pass
+        exchange = factory()
+        ticker = exchange.fetch_ticker(symbol)
+        balance = exchange.fetch_balance()
+        usdt = balance.get("USDT", {}).get("free", 0)
+        print(f"  [OK] last price: {ticker.get('last')}")
+        print(f"  [OK] available USDT: {usdt}")
+        return True
+    except Exception as exc:
+        print(f"  [FAIL] {type(exc).__name__}: {exc}")
+        return False
 
-# ---------- 合约 ----------
-print("\n【合约】尝试连接 demo-fapi.binance.com")
-try:
-    ex = ccxt.binance({
-        "apiKey": FUTURES_KEYS["apiKey"],
-        "secret": FUTURES_KEYS["secret"],
-        "enableRateLimit": True,
-        "options": {"defaultType": "future", "adjustForTimeDifference": True},
-    })
-    ex.urls["api"]["fapiPublic"] = DEMO_FAPI_URL + "/fapi/v1"
-    ex.urls["api"]["fapiPrivate"] = DEMO_FAPI_URL + "/fapi/v1"
-    ex.load_markets()
-    print("  load_markets ✓")
-    bal = ex.fetch_balance()
-    usdt = bal.get("USDT", {}).get("free", 0)
-    print(f"  fetch_balance ✓  USDT可用: {usdt}")
-except Exception as e:
-    print(f"  ✗ {type(e).__name__}: {e}")
-    try:
-        print("  fapi 相关 URL 键:", [k for k in ex.urls['api'] if 'fapi' in k.lower()])
-    except Exception:
-        pass
 
-print("\n" + "=" * 60)
-print("把以上完整输出贴出来，即可定位问题。")
+def main() -> int:
+    print(f"ccxt version: {ccxt.__version__}")
+    print("Configured Demo Trading endpoints:")
+    for name, url in demo_api_urls().items():
+        print(f"  {name}: {url}")
+
+    results = [
+        _diagnose("spot", make_spot_exchange, "BTC/USDT"),
+        _diagnose("futures", make_futures_exchange, "BTC/USDT:USDT"),
+    ]
+    if all(results):
+        print("\n[OK] Both Demo Trading connections are healthy.")
+        return 0
+    print("\n[FAIL] One or more Demo Trading connections failed.")
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

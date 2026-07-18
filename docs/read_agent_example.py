@@ -1,4 +1,8 @@
-"""
+"""Archived stage-2 read-only Agent example.
+
+This file is documentation only and is not a maintained application entrypoint.
+Use ``agent.trade_agent`` for the current Agent implementation.
+
 LangGraph 只读 Agent（阶段 2）
 ==============================
 把自然语言 → LLM function calling → 调用只读查询工具。

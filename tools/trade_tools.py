@@ -71,6 +71,27 @@ def _prepare_futures(symbol: str, leverage: int):
     return ex, sym
 
 
+def _fetch_hedged_mode(ex, symbol: str) -> bool:
+    """Read account position mode without ever changing it."""
+    try:
+        mode = ex.fetch_position_mode(symbol)
+    except Exception as exc:
+        raise RuntimeError("无法读取 Binance 持仓模式，已安全停止执行") from exc
+    if not isinstance(mode, dict) or "hedged" not in mode:
+        raise RuntimeError("Binance 持仓模式返回异常，已安全停止执行")
+    return bool(mode["hedged"])
+
+
+def _position_params(hedged: bool, *, reduce_only: bool = False) -> dict:
+    """Build ccxt parameters for the account's existing position mode."""
+    params = {}
+    if hedged:
+        params["hedged"] = True
+    if reduce_only:
+        params["reduceOnly"] = True
+    return params
+
+
 def futures_open(symbol: str, side: str, amount: float, leverage: int,
                  stop_loss: float = None) -> dict:
     """
@@ -79,17 +100,20 @@ def futures_open(symbol: str, side: str, amount: float, leverage: int,
     """
     ex, sym = _prepare_futures(symbol, leverage)
     order_side = "buy" if side == "long" else "sell"
+    hedged = _fetch_hedged_mode(ex, sym)
 
     # 主仓位（市价开）
-    order = ex.create_order(sym, "market", order_side, amount, None,
-                            {"marginMode": "isolated"})
+    order = ex.create_order(
+        sym, "market", order_side, amount, None, _position_params(hedged)
+    )
     result = {"position": _summarize(order)}
 
     # 可选止损：反向的 reduceOnly STOP_MARKET
     if stop_loss is not None:
         sl_side = "sell" if side == "long" else "buy"
-        sl = ex.create_order(sym, "STOP_MARKET", sl_side, amount, None,
-                             {"stopPrice": stop_loss, "reduceOnly": True})
+        sl_params = _position_params(hedged, reduce_only=True)
+        sl_params["stopPrice"] = stop_loss
+        sl = ex.create_order(sym, "STOP_MARKET", sl_side, amount, None, sl_params)
         result["stop_loss"] = _summarize(sl)
 
     return result
@@ -106,6 +130,7 @@ def futures_close(symbol: str, side: str = None, amount: float = None,
     ex = get_futures()
     sym = _swap_symbol(symbol)
     positions = ex.fetch_positions([sym])
+    hedged = _fetch_hedged_mode(ex, sym)
     closed = []
     for p in positions:
         contracts = abs(float(p.get("contracts") or 0))
@@ -123,11 +148,11 @@ def futures_close(symbol: str, side: str = None, amount: float = None,
         if price:
             # 限价平仓（止盈/止损）
             order = ex.create_order(sym, "limit", close_side, qty, price,
-                                    {"reduceOnly": True})
+                                    _position_params(hedged, reduce_only=True))
         else:
             # 市价平仓
             order = ex.create_order(sym, "market", close_side, qty, None,
-                                    {"reduceOnly": True})
+                                    _position_params(hedged, reduce_only=True))
         closed.append(_summarize(order))
     return {"closed_positions": closed or "没有匹配的持仓"}
 
@@ -136,6 +161,21 @@ def set_leverage_tool(symbol: str, leverage: int) -> dict:
     """单独设置某合约的杠杆。"""
     ex, sym = _prepare_futures(symbol, leverage)
     return {"symbol": sym, "leverage": leverage, "margin_mode": "isolated"}
+
+
+def futures_cancel(symbol: str) -> dict:
+    """撤销合约所有未成交挂单（止损单、限价单等）。"""
+    ex = get_futures()
+    sym = _swap_symbol(symbol)
+    try:
+        orders = ex.fetch_open_orders(sym)
+        canceled = []
+        for o in orders:
+            res = ex.cancel_order(o["id"], sym)
+            canceled.append(_summarize(res))
+        return {"canceled": canceled if canceled else "没有未成交挂单"}
+    except Exception as e:
+        return {"error": str(e), "hint": "可去 testnet.binancefuture.com 手动取消"}
 
 
 # ===================== 辅助 =====================

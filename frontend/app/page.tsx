@@ -36,6 +36,7 @@ type Health = {
   guardrails: {
     max_order_usdt: number;
     max_leverage: number;
+    max_daily_loss_usdt: number;
     allowed_symbols: string[];
     confirmation_required: boolean;
   };
@@ -362,6 +363,7 @@ export default function Dashboard() {
           <div className="safety-row"><span>模式</span><b>{health?.mode?.toUpperCase() ?? "TESTNET"}</b></div>
           <div className="safety-row"><span>单笔上限</span><b>{health?.guardrails.max_order_usdt ?? 100} USDT</b></div>
           <div className="safety-row"><span>杠杆上限</span><b>{health?.guardrails.max_leverage ?? 20}×</b></div>
+          <div className="safety-row"><span>日亏熔断</span><b>{health?.guardrails.max_daily_loss_usdt ?? 50} USDT</b></div>
         </div>
         <button className="collapse" onClick={() => setSidebarCollapsed((value) => !value)} title={sidebarCollapsed ? "展开导航" : "收起导航"}>
           {sidebarCollapsed ? <PanelLeftOpen size={16} /> : <PanelLeftClose size={16} />}

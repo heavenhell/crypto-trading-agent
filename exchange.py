@@ -10,7 +10,12 @@
   如果你有两套 key（旧 testnet 分开申请的），现货用 SPOT_KEYS，合约用 FUTURES_KEYS。
 """
 import ccxt
-from config.settings import SPOT_KEYS, FUTURES_KEYS, TRADING_MODE
+from config.settings import (
+    FUTURES_KEYS,
+    SPOT_KEYS,
+    TRADING_MODE,
+    require_trading_mode_confirmation,
+)
 
 # Binance Demo Trading 新端点
 DEMO_SPOT_BASE = "https://demo-api.binance.com"
@@ -47,6 +52,8 @@ def make_spot_exchange():
     因为 Demo Trading 的 sapi 端点不完整（margin/allPairs 等 404），
     不能直接在 demo 端点上 load_markets，必须先在生产环境加载。
     """
+    require_trading_mode_confirmation()
+
     # 第一步：无 auth 创建，从生产环境装载市场数据
     ex = ccxt.binance({
         "enableRateLimit": True,
@@ -81,6 +88,8 @@ def make_futures_exchange():
     这是因为 ccxt 的 set_sandbox_mode 对 Binance 合约已失效，
     必须手动替换 urls["api"]。
     """
+    require_trading_mode_confirmation()
+
     # 第一步：无 auth 创建，只装载市场数据
     ex = ccxt.binance({
         "enableRateLimit": True,

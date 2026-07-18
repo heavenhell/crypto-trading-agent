@@ -11,8 +11,11 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from .quality import utc_now
+
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DB_PATH = ROOT / "data" / "context.db"
+CONTEXT_POLICY_VERSION = "2"
 
 
 class ContextStore:
@@ -51,6 +54,9 @@ class ContextStore:
                     quality REAL NOT NULL,
                     pinned INTEGER NOT NULL DEFAULT 0,
                     special_event TEXT,
+                    trust_state TEXT NOT NULL DEFAULT 'trusted',
+                    quarantined INTEGER NOT NULL DEFAULT 0,
+                    expires_at TEXT,
                     quality_flags TEXT NOT NULL DEFAULT '[]',
                     metadata_json TEXT NOT NULL DEFAULT '{}',
                     content_hash TEXT NOT NULL,
@@ -60,7 +66,6 @@ class ContextStore:
                     ON context_items(session_id, id DESC);
                 CREATE INDEX IF NOT EXISTS idx_context_special
                     ON context_items(session_id, pinned, special_event);
-
                 CREATE VIRTUAL TABLE IF NOT EXISTS context_fts USING fts5(
                     content, raw_content, content='context_items', content_rowid='id',
                     tokenize='unicode61'
@@ -94,8 +99,63 @@ class ContextStore:
                 );
                 CREATE INDEX IF NOT EXISTS idx_summary_session
                     ON context_summaries(session_id, id DESC);
+                CREATE TABLE IF NOT EXISTS context_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
                 """
             )
+            columns = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(context_items)")
+            }
+            if "trust_state" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE context_items ADD COLUMN trust_state TEXT NOT NULL DEFAULT 'trusted'"
+                )
+            if "quarantined" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE context_items ADD COLUMN quarantined INTEGER NOT NULL DEFAULT 0"
+                )
+            if "expires_at" not in columns:
+                self._conn.execute(
+                    "ALTER TABLE context_items ADD COLUMN expires_at TEXT"
+                )
+            self._conn.execute(
+                """CREATE INDEX IF NOT EXISTS idx_context_trust
+                   ON context_items(session_id, trust_state, quarantined, expires_at)"""
+            )
+
+            policy_row = self._conn.execute(
+                "SELECT value FROM context_meta WHERE key='context_policy_version'"
+            ).fetchone()
+            if not policy_row or policy_row["value"] != CONTEXT_POLICY_VERSION:
+                # Old tool/assistant content may have been derived from untrusted web text.
+                # Preserve raw rows for audit, but remove them from durable recall.
+                # Rebuild first because legacy databases may contain rows created
+                # before FTS triggers existed; otherwise the UPDATE trigger's
+                # delete command can report a malformed FTS index.
+                self._conn.execute(
+                    "INSERT INTO context_fts(context_fts) VALUES('rebuild')"
+                )
+                self._conn.execute(
+                    """UPDATE context_items
+                       SET trust_state='untrusted_external', pinned=0,
+                           expires_at=COALESCE(expires_at, created_at)
+                       WHERE role IN ('tool', 'assistant')"""
+                )
+                self._conn.execute(
+                    """UPDATE context_items
+                       SET trust_state='quarantined', quarantined=1, pinned=0
+                       WHERE quality_flags LIKE '%possible_prompt_injection%'"""
+                )
+                self._conn.execute("DELETE FROM context_summaries")
+                self._conn.execute(
+                    """INSERT INTO context_meta(key, value)
+                       VALUES('context_policy_version', ?)
+                       ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                    (CONTEXT_POLICY_VERSION,),
+                )
             self._conn.commit()
 
     @staticmethod
@@ -110,6 +170,9 @@ class ContextStore:
             item["raw_content"], item["language"], item["source"], item.get("source_url"),
             item.get("source_timestamp"), item["importance"], item["quality"],
             1 if item.get("pinned") else 0, item.get("special_event"),
+            item.get("trust_state", "trusted"),
+            1 if item.get("quarantined") else 0,
+            item.get("expires_at"),
             json.dumps(item.get("quality_flags", []), ensure_ascii=False),
             json.dumps(item.get("metadata", {}), ensure_ascii=False), content_hash,
         )
@@ -118,8 +181,9 @@ class ContextStore:
                 """INSERT OR IGNORE INTO context_items (
                     session_id, created_at, role, kind, content, raw_content, language,
                     source, source_url, source_timestamp, importance, quality, pinned,
-                    special_event, quality_flags, metadata_json, content_hash
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    special_event, trust_state, quarantined, expires_at, quality_flags,
+                    metadata_json, content_hash
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 values,
             )
             self._conn.commit()
@@ -135,6 +199,7 @@ class ContextStore:
     def _deserialize(row: sqlite3.Row) -> dict[str, Any]:
         item = dict(row)
         item["pinned"] = bool(item["pinned"])
+        item["quarantined"] = bool(item["quarantined"])
         item["quality_flags"] = json.loads(item.pop("quality_flags", "[]"))
         item["metadata"] = json.loads(item.pop("metadata_json", "{}"))
         return item
@@ -144,8 +209,11 @@ class ContextStore:
             rows = self._conn.execute(
                 """SELECT * FROM context_items
                    WHERE session_id=? AND quality>=?
+                     AND trust_state IN ('trusted', 'promoted')
+                     AND quarantined=0
+                     AND (expires_at IS NULL OR expires_at>?)
                    ORDER BY id DESC LIMIT ?""",
-                (session_id, min_quality, limit),
+                (session_id, min_quality, utc_now(), limit),
             ).fetchall()
         return [self._deserialize(row) for row in reversed(rows)]
 
@@ -154,8 +222,11 @@ class ContextStore:
             rows = self._conn.execute(
                 """SELECT * FROM context_items
                    WHERE session_id=? AND (pinned=1 OR special_event IS NOT NULL)
+                     AND trust_state IN ('trusted', 'promoted')
+                     AND quarantined=0
+                     AND (expires_at IS NULL OR expires_at>?)
                    ORDER BY importance DESC, id DESC LIMIT ?""",
-                (session_id, limit),
+                (session_id, utc_now(), limit),
             ).fetchall()
         return [self._deserialize(row) for row in rows]
 
@@ -174,16 +245,23 @@ class ContextStore:
                     """SELECT c.*, bm25(context_fts) AS rank
                        FROM context_fts JOIN context_items c ON c.id=context_fts.rowid
                        WHERE context_fts MATCH ? AND c.session_id=? AND c.quality>=?
+                         AND c.trust_state IN ('trusted', 'promoted')
+                         AND c.quarantined=0
+                         AND (c.expires_at IS NULL OR c.expires_at>?)
                        ORDER BY rank, c.importance DESC LIMIT ?""",
-                    (fts_query, session_id, min_quality, limit),
+                    (fts_query, session_id, min_quality, utc_now(), limit),
                 ).fetchall()
             except sqlite3.OperationalError:
                 like = f"%{query[:80]}%"
                 rows = self._conn.execute(
                     """SELECT *, 0 AS rank FROM context_items
-                       WHERE session_id=? AND quality>=? AND (content LIKE ? OR raw_content LIKE ?)
+                       WHERE session_id=? AND quality>=?
+                         AND trust_state IN ('trusted', 'promoted')
+                         AND quarantined=0
+                         AND (expires_at IS NULL OR expires_at>?)
+                         AND (content LIKE ? OR raw_content LIKE ?)
                        ORDER BY importance DESC, id DESC LIMIT ?""",
-                    (session_id, min_quality, like, like, limit),
+                    (session_id, min_quality, utc_now(), like, like, limit),
                 ).fetchall()
         return [self._deserialize(row) for row in rows]
 
@@ -201,10 +279,34 @@ class ContextStore:
                 return []
             rows = self._conn.execute(
                 """SELECT * FROM context_items
-                   WHERE session_id=? AND id>? AND id<=? ORDER BY id""",
-                (session_id, last, cutoff_row["id"]),
+                   WHERE session_id=? AND id>? AND id<=?
+                     AND trust_state IN ('trusted', 'promoted')
+                     AND quarantined=0
+                     AND (expires_at IS NULL OR expires_at>?)
+                   ORDER BY id""",
+                (session_id, last, cutoff_row["id"], utc_now()),
             ).fetchall()
         return [self._deserialize(row) for row in rows]
+
+    def get_item(self, session_id: str, item_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM context_items WHERE session_id=? AND id=?",
+                (session_id, int(item_id)),
+            ).fetchone()
+        return self._deserialize(row) if row else None
+
+    def promote(self, session_id: str, item_id: int) -> bool:
+        """Promote a non-quarantined item after explicit user confirmation."""
+        with self._lock:
+            cursor = self._conn.execute(
+                """UPDATE context_items
+                   SET trust_state='promoted', expires_at=NULL
+                   WHERE session_id=? AND id=? AND quarantined=0""",
+                (session_id, int(item_id)),
+            )
+            self._conn.commit()
+        return cursor.rowcount == 1
 
     def add_summary(self, summary: dict[str, Any]) -> None:
         with self._lock:
@@ -245,10 +347,16 @@ class ContextStore:
                 "SELECT COUNT(*) AS count FROM context_summaries WHERE session_id=?",
                 (session_id,),
             ).fetchone()["count"]
+            trust_rows = self._conn.execute(
+                """SELECT trust_state, COUNT(*) AS count
+                   FROM context_items WHERE session_id=? GROUP BY trust_state""",
+                (session_id,),
+            ).fetchall()
         return {
             "items": row["items"] or 0,
             "pinned": row["pinned"] or 0,
             "avg_quality": round(row["avg_quality"] or 0.0, 3),
             "raw_chars": row["raw_chars"] or 0,
             "summaries": summaries,
+            "trust_states": {row["trust_state"]: row["count"] for row in trust_rows},
         }

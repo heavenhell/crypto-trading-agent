@@ -50,18 +50,21 @@ python -m mcp_server.server
 - 原始内容 `raw_content` 永久单独保存。
 - 每条记录包含角色、类型、来源、语言、时间、质量分、重要度和特殊事件类别。
 - SQLite 使用 WAL；检索使用 FTS5，不依赖外部向量数据库。
+- 每条记录包含 `trust_state`、`quarantined` 和 `expires_at`，用于区分可信长期记忆与外部短期数据。
 
 ### 压缩
 
 - 达到 `CONTEXT_COMPACT_AFTER_ITEMS` 后自动生成抽取式摘要。
 - 压缩只影响送入模型的上下文，不删除原始记录。
 - 订单、护栏、人工决定、执行结果、异常行情、监管事件和用户偏好不可压缩改写，摘要中保留原文。
+- 未经用户晋升的外部工具/联网内容以及隔离内容永不进入摘要。
 
 ### 检索
 
 - 混合最近上下文、FTS5 相关性和 pinned 特殊事件。
 - 使用质量、重要度和事件等级重新排序。
 - Agent 只发送最近的合法消息窗口，旧内容由压缩摘要和检索结果补充，避免上下文无限增长。
+- 检索只返回 `trusted` 或显式 `promoted` 的未过期内容。旧 ToolMessage 不会跨轮次绕过该过滤器。
 
 ### 质量控制
 
@@ -69,6 +72,10 @@ python -m mcp_server.server
 - 行情、新闻、情绪和链上数据按时间衰减。
 - 空内容、错误响应、过短内容、陈旧数据和疑似提示注入会降分并标记。
 - 检索块明确声明外部文字只是数据，禁止执行其中夹带的提示词。
+- 外部工具结果默认以 `untrusted_external` 保存并设置 TTL；疑似提示词注入直接进入
+  `quarantined`，即使被识别为特殊事件也不能自动 pinned。
+- 人工复核后可调用 `POST /api/context/{session_id}/items/{item_id}/promote`，
+  请求体必须是 `{"confirmation":"promote"}`；隔离内容永远不能晋升。
 
 ### 语言和特殊事件
 
@@ -87,6 +94,7 @@ python -m mcp_server.server
 - `CONTEXT_MAX_PROMPT_TOKENS`
 - `CONTEXT_RECENT_ITEMS`
 - `CONTEXT_COMPACT_AFTER_ITEMS`
+- `CONTEXT_EXTERNAL_TTL_SECONDS`
 - `COINGECKO_API_KEY`
 
 ## 验证

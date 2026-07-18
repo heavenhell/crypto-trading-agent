@@ -22,6 +22,12 @@ def compress_items(session_id: str, items: list[dict[str, Any]], max_chars: int 
     copied exactly into the summary, so order decisions, shocks and user language are
     never rewritten by an LLM.
     """
+    items = [
+        item
+        for item in items
+        if item.get("trust_state", "trusted") in {"trusted", "promoted"}
+        and not item.get("quarantined", False)
+    ]
     if not items:
         return None
 

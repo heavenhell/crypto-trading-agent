@@ -5,9 +5,11 @@
 这是"即使 LLM 解析错了也不会造成损失"的第一道防线。
 """
 from collections.abc import Callable
+import math
 
 from config.settings import Guardrails
 from exchange import get_spot, get_futures
+from tools.daily_risk import fetch_daily_realized_pnl
 from tools.order_sizing import (
     OrderSizingError,
     margin_from_contracts,
@@ -20,6 +22,7 @@ SPOT_ACTIONS = {"buy", "sell", "limit_buy", "limit_sell", "cancel"}
 FUTURES_ACTIONS = {"open_long", "open_short", "close", "set_leverage", "cancel"}
 RISK_INCREASING_ACTIONS = {"buy", "sell", "limit_buy", "limit_sell", "open_long", "open_short"}
 PriceFetcher = Callable[[str, str], object]
+DailyPnlFetcher = Callable[[], object]
 
 
 def _base_of(symbol: str) -> str:
@@ -31,6 +34,7 @@ def check_order(
     order: dict,
     *,
     price_fetcher: PriceFetcher | None = None,
+    daily_pnl_fetcher: DailyPnlFetcher | None = None,
 ) -> tuple[bool, str]:
     """
     校验一个下单意图。order 是 LLM 解析出来的结构化字典，形如：
@@ -71,6 +75,22 @@ def check_order(
     # 3. 单笔本金上限（只检查会增加风险的操作）
     if action not in RISK_INCREASING_ACTIONS:
         return True, "护栏校验通过"
+
+    # 3a. 账户级日亏损熔断。读取失败时必须 fail-closed。
+    try:
+        fetch_daily_pnl = daily_pnl_fetcher or fetch_daily_realized_pnl
+        daily_pnl = float(fetch_daily_pnl())
+        if not math.isfinite(daily_pnl):
+            raise ValueError("已实现盈亏不是有限数字")
+    except Exception as exc:
+        return False, f"无法安全读取当日已实现盈亏，已停止新增风险：{exc}"
+    if daily_pnl <= -Guardrails.MAX_DAILY_LOSS_USDT:
+        return False, (
+            f"当日已实现盈亏 {daily_pnl:.2f} USDT，已触发 "
+            f"{Guardrails.MAX_DAILY_LOSS_USDT:.2f} USDT 日亏损熔断；仅允许撤单或平仓"
+        )
+
+    # 3b. 单笔本金/保证金上限。
     try:
         margin = _estimate_margin(order, price_fetcher=price_fetcher)
     except OrderSizingError as exc:

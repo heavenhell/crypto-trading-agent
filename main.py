@@ -14,6 +14,7 @@ python main.py
 from langchain_core.messages import HumanMessage
 from langgraph.types import Command
 from agent.trade_agent import build_graph
+from config.settings import TRADING_MODE, require_trading_mode_confirmation
 
 CONFIG = {"configurable": {"thread_id": "cli-session"}}
 
@@ -27,8 +28,10 @@ def print_ai(messages):
 
 
 def main():
+    require_trading_mode_confirmation(interactive=True)
     print("=" * 58)
-    print("数字货币交易助手 · 完整版（testnet 假钱）")
+    money_label = "真钱 MAINNET" if TRADING_MODE == "mainnet" else "TESTNET 假钱"
+    print(f"数字货币交易助手 · 完整版（{money_label}）")
     print("查询直接问；下单会先护栏校验再请你确认。quit 退出。")
     print("=" * 58)
 

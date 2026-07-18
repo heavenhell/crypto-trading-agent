@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import gradio as gr
 from langchain_core.messages import HumanMessage
 from langgraph.types import Command
+from config.settings import TRADING_MODE, require_trading_mode_confirmation
 
 # 延迟初始化：等用户第一次发消息时才编译 graph（避免启动时卡住）
 _graph = None
@@ -182,10 +183,11 @@ def confirm_reject(pending_state, chatbot_history) -> tuple:
 
 
 def build_ui():
+    mode_label = "MAINNET 真钱" if TRADING_MODE == "mainnet" else "TESTNET 假钱"
     with gr.Blocks(title="数字货币交易助手") as demo:
-        gr.Markdown("""
+        gr.Markdown(f"""
         # 数字货币交易助手
-        Binance Testnet · 现货 + 合约 · 技术分析 · 市场情绪
+        Binance {mode_label} · 现货 + 合约 · 技术分析 · 市场情绪
         """)
 
         chatbot = gr.Chatbot(height=500, label="对话")
@@ -232,6 +234,7 @@ def build_ui():
 
 
 if __name__ == "__main__":
+    require_trading_mode_confirmation(interactive=True)
     print("正在初始化 Agent（加载交易所+LLM）...")
     g = get_graph()
     print("Agent 初始化完成，启动 Web 界面...")

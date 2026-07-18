@@ -18,7 +18,6 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from flask import Flask, jsonify, request
 from langchain_core.messages import HumanMessage
 
-from agent.trade_agent import build_graph
 from config.settings import (
     FEISHU_BIND_HOST,
     FEISHU_BIND_PORT,
@@ -36,6 +35,10 @@ graph = None
 def get_graph():
     global graph
     if graph is None:
+        # Keep module import and authenticated health/callback validation free
+        # from LLM credentials. Build the trading graph only for a real message.
+        from agent.trade_agent import build_graph
+
         graph = build_graph()
     return graph
 
